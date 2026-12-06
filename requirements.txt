@@ -1,0 +1,12 @@
+opencv-contrib-python>=4.10.0
+mediapipe>=0.10.18
+numpy>=1.26.0
+pandas>=2.2.0
+pillow>=10.3.0
+plotly>=5.22.0
+streamlit>=1.38.0
+openpyxl>=3.1.2
+reportlab>=4.2.0
+argon2-cffi>=23.1.0
+requests>=2.32.0
+pytest>=8.0.0

@@ -1,0 +1,47 @@
+# Python bytecode & test caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Virtual environments & secrets
+.venv/
+venv/
+env/
+.env
+.env.*
+*.pem
+*.key
+
+# SQLite databases & backups (exclude personal attendance & admin records)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+backups/
+
+# Biometric face datasets & unknown snapshots (protect student privacy)
+dataset/
+!dataset/.gitkeep
+
+# Pretrained / trained binary model files
+models/*.onnx
+models/*.task
+models/*.yml
+trainer.yml
+
+# Generated report exports & logs
+exports/
+*.csv
+*.xlsx
+*.pdf
+*.log
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

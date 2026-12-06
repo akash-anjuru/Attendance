@@ -1,0 +1,16 @@
+[theme]
+base = "dark"
+primaryColor = "#3B82F6"
+backgroundColor = "#080E1C"
+secondaryBackgroundColor = "#101A2E"
+textColor = "#F8FAFC"
+font = "sans serif"
+
+[server]
+runOnSave = true
+fileWatcherType = "auto"
+folderWatchBlacklist = ["dataset", "models", "backups", "exports", "__pycache__", ".pytest_cache"]
+
+[client]
+showErrorDetails = "full"
+toolbarMode = "developer"
