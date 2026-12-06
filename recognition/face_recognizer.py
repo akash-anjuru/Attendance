@@ -205,13 +205,13 @@ class FaceRecognizer:
         best_sim = -1.0
 
         for sid, gallery_vecs in self._sface_gallery.items():
-            # Blend max similarity and mean-centroid similarity for robustness across angles
-            sims = [float(np.dot(query_vec, ref)) for ref in gallery_vecs]
-            max_sim = max(sims)
-            centroid = np.mean(gallery_vecs, axis=0)
-            c_norm = float(np.linalg.norm(centroid))
-            centroid_sim = float(np.dot(query_vec, centroid / c_norm)) if c_norm > 0 else max_sim
-            combined_sim = 0.7 * max_sim + 0.3 * centroid_sim
+            sims = sorted([float(np.dot(query_vec, ref)) for ref in gallery_vecs], reverse=True)
+            max_sim = sims[0]
+            if len(sims) >= 3:
+                top_mean = float(np.mean(sims[:3]))
+                combined_sim = 0.85 * max_sim + 0.15 * top_mean
+            else:
+                combined_sim = max_sim
             if combined_sim > best_sim:
                 best_sim = combined_sim
                 best_sid = sid

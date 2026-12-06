@@ -1,19 +1,26 @@
 """Centralized configuration for the Smart Attendance Management System."""
 
+import os
 from pathlib import Path
 
-# Base paths
+# Detect Vercel serverless environment (filesystem outside /tmp is read-only)
+IS_VERCEL = bool(os.environ.get("VERCEL") or os.environ.get("VERCEL_ENV"))
+
+# Base & runtime storage paths
 BASE_DIR = Path(__file__).resolve().parent
-DATA_DIR = BASE_DIR
-DATASET_DIR = BASE_DIR / "dataset"
-MODELS_DIR = BASE_DIR / "models"
-EXPORTS_DIR = BASE_DIR / "exports"
-BACKUPS_DIR = BASE_DIR / "backups"
+RUNTIME_DIR = Path("/tmp/smart_attendance") if IS_VERCEL else BASE_DIR
+
+DATA_DIR = RUNTIME_DIR
+DATASET_DIR = RUNTIME_DIR / "dataset"
+MODELS_DIR = RUNTIME_DIR / "models"
+EXPORTS_DIR = RUNTIME_DIR / "exports"
+BACKUPS_DIR = RUNTIME_DIR / "backups"
 ASSETS_DIR = BASE_DIR / "assets"
+STATIC_DIR = BASE_DIR / "static"
 PROFILES_DIR = DATASET_DIR / "_profiles"
 UNKNOWN_SNAPSHOTS_DIR = DATASET_DIR / "_unknown"
 
-DB_PATH = BASE_DIR / "attendance.db"
+DB_PATH = RUNTIME_DIR / "attendance.db"
 LEGACY_TRAINER_FILE = MODELS_DIR / "trainer.yml"
 ROOT_LEGACY_TRAINER_FILE = BASE_DIR / "trainer.yml"
 LOGO_PATH = ASSETS_DIR / "logo.png"
@@ -42,20 +49,21 @@ FACE_LANDMARKER_URL = (
 
 # Vision & Recognition defaults
 CAMERA_INDEX = 0
-SAMPLES_NEEDED = 20
+SAMPLES_NEEDED = 12
 FACE_SIZE = (200, 200)
+YUNET_MAX_SIDE = 960               # Downscale huge smartphone photos before YuNet detection
 
 # Thresholds are strictly separated per model family
-SFACE_COSINE_THRESHOLD = 0.40      # Cosine similarity >= 0.40 is a match (OpenCV default ~0.363)
-YUNET_SCORE_THRESHOLD = 0.80       # Minimum face detection confidence
+SFACE_COSINE_THRESHOLD = 0.36      # OpenCV Zoo SFace cosine threshold (~0.363)
+YUNET_SCORE_THRESHOLD = 0.78       # Minimum face detection confidence
 YUNET_NMS_THRESHOLD = 0.30
 LBPH_CONFIDENCE_THRESHOLD = 65.0   # Lower = better match for LBPH distance
 
 # Image Quality Gate defaults
-MIN_FACE_PIXEL_SIZE = 70
-MIN_BLUR_LAPLACIAN_VAR = 45.0
-MIN_BRIGHTNESS = 40.0
-MAX_BRIGHTNESS = 225.0
+MIN_FACE_PIXEL_SIZE = 64
+MIN_BLUR_LAPLACIAN_VAR = 35.0
+MIN_BRIGHTNESS = 35.0
+MAX_BRIGHTNESS = 230.0
 
 # Experimental Liveness defaults
 LIVENESS_EAR_THRESHOLD = 0.21
@@ -95,8 +103,10 @@ def ensure_directories() -> None:
         MODELS_DIR,
         EXPORTS_DIR,
         BACKUPS_DIR,
-        ASSETS_DIR,
         PROFILES_DIR,
         UNKNOWN_SNAPSHOTS_DIR,
     ):
         directory.mkdir(parents=True, exist_ok=True)
+    if not IS_VERCEL:
+        ASSETS_DIR.mkdir(parents=True, exist_ok=True)
+        STATIC_DIR.mkdir(parents=True, exist_ok=True)

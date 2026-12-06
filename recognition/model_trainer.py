@@ -1,4 +1,4 @@
-"""Model trainer: extracts SFace embeddings, trains LBPH fallback, and evaluates accuracy."""
+"""Model trainer: syncs profile photos, extracts SFace embeddings, trains LBPH fallback, and evaluates accuracy."""
 
 from __future__ import annotations
 
@@ -11,8 +11,10 @@ import numpy as np
 
 import config
 from database.database import DatabaseManager
-from recognition.face_detector import DetectedFace, FaceDetector
+from recognition.face_capture import FaceCaptureSession
+from recognition.face_detector import DetectedFace, FaceDetector, load_image_bgr
 from recognition.face_recognizer import FaceRecognizer
+from recognition.model_downloader import ensure_models_available
 from recognition.quality import apply_lighting_normalization
 
 
@@ -30,6 +32,68 @@ class ModelTrainer:
         self.models_dir = Path(models_dir) if models_dir is not None else config.MODELS_DIR
         self.models_dir.mkdir(parents=True, exist_ok=True)
 
+    def sync_profile_photos(self, detector: FaceDetector) -> int:
+        """
+        Auto-enroll any active consented student who has a profile photo on disk
+        but zero face images inside dataset/<student_id>/.
+        """
+        rows = self.db.fetchall(
+            """
+            SELECT student_id, profile_photo_path
+            FROM students
+            WHERE is_active = 1 AND biometric_consent = 1 AND profile_photo_path != ''
+            """
+        )
+        synced = 0
+        for row in rows:
+            sid = int(row["student_id"])
+            stu_dir = self.dataset_dir / str(sid)
+            existing = (
+                [p for p in stu_dir.iterdir() if p.suffix.lower() in (".jpg", ".jpeg", ".png")]
+                if stu_dir.exists()
+                else []
+            )
+            if existing:
+                continue
+            photo = load_image_bgr(row["profile_photo_path"])
+            if photo is None:
+                continue
+            cap = FaceCaptureSession(
+                self.db,
+                student_id=sid,
+                target_samples=1,
+                dataset_dir=self.dataset_dir,
+                replace_existing=False,
+            )
+            saved, _, _ = cap.save_uploaded_images([photo], detector, skip_quality_gate=True)
+            if saved > 0:
+                synced += 1
+        return synced
+
+    @staticmethod
+    def _detect_with_border_retry(detector: FaceDetector, img: np.ndarray) -> tuple[np.ndarray, Optional[DetectedFace]]:
+        """Run detector on image, adding a neutral border if a tight crop missed landmarks."""
+        faces = detector.detect(img)
+        if faces:
+            return img, max(faces, key=lambda f: f.bbox[2] * f.bbox[3])
+
+        ih, iw = img.shape[:2]
+        pad_x = max(24, int(iw * 0.45))
+        pad_y = max(24, int(ih * 0.45))
+        padded = cv2.copyMakeBorder(
+            img,
+            pad_y,
+            pad_y,
+            pad_x,
+            pad_x,
+            cv2.BORDER_REPLICATE,
+        )
+        faces_padded = detector.detect(padded)
+        if faces_padded:
+            return padded, max(faces_padded, key=lambda f: f.bbox[2] * f.bbox[3])
+
+        return img, DetectedFace(bbox=(0, 0, iw, ih), score=1.0, raw_yunet=None, backend="crop")
+
     def train_all(
         self,
         actor: Optional[dict[str, Any]] = None,
@@ -38,10 +102,15 @@ class ModelTrainer:
     ) -> dict[str, Any]:
         """
         Process all enrolled student folders in dataset/:
-        1. Extract & persist SFace 128-D embeddings (if SFace ONNX is present).
-        2. Train LBPH fallback recognizer (models/trainer.yml).
-        3. Evaluate holdout accuracy metrics instead of assuming accuracy.
+        1. Ensure YuNet & SFace ONNX models are present locally.
+        2. Auto-enroll any consented profile photos missing dataset samples.
+        3. Extract & persist SFace 128-D aligned embeddings.
+        4. Train LBPH fallback recognizer (if opencv-contrib cv2.face is installed).
+        5. Evaluate holdout accuracy metrics.
         """
+        if yunet_path is None and sface_path is None:
+            ensure_models_available(("yunet", "sface"))
+
         detector = FaceDetector(yunet_path=yunet_path, prefer_yunet=True)
         recognizer_helper = FaceRecognizer(
             self.db,
@@ -49,6 +118,8 @@ class ModelTrainer:
             lbph_path=self.models_dir / "trainer.yml",
             prefer_backend="sface",
         )
+
+        synced_profiles = self.sync_profile_photos(detector)
 
         active_students = {
             int(r["student_id"]): r["full_name"]
@@ -61,7 +132,6 @@ class ModelTrainer:
         lbph_labels: list[int] = []
         processed_samples = 0
 
-        # Clear stale embeddings before rebuilding from current dataset
         self.db.execute("DELETE FROM face_embeddings")
 
         for student_dir in sorted(self.dataset_dir.iterdir()) if self.dataset_dir.exists() else []:
@@ -78,45 +148,33 @@ class ModelTrainer:
 
             with self.db.transaction() as conn:
                 for img_path in image_files:
-                    img = cv2.imread(str(img_path))
+                    img = load_image_bgr(img_path)
                     if img is None or img.size == 0:
                         continue
 
                     student_sample_count += 1
                     processed_samples += 1
 
-                    # Prepare LBPH grayscale sample
                     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
                     lbph_crop = apply_lighting_normalization(cv2.resize(gray, config.FACE_SIZE))
                     lbph_faces.append(lbph_crop)
                     lbph_labels.append(sid)
 
-                    # Extract SFace embedding if available
                     if recognizer_helper._sface is not None:
-                        faces = detector.detect(img)
-                        if faces:
-                            target_face = max(faces, key=lambda f: f.bbox[2] * f.bbox[3])
-                        else:
-                            # Already-cropped face sample fallback
-                            ih, iw = img.shape[:2]
-                            target_face = DetectedFace(
-                                bbox=(0, 0, iw, ih),
-                                score=1.0,
-                                raw_yunet=None,
-                                backend="crop",
-                            )
-                        vec = recognizer_helper.extract_sface_embedding(img, target_face)
-                        if vec is not None:
-                            sface_embeddings_by_student.setdefault(sid, []).append(vec)
-                            blur_score = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-                            conn.execute(
-                                """
-                                INSERT INTO face_embeddings (
-                                    student_id, model_name, embedding, sample_path, quality_score, created_at
-                                ) VALUES (?, 'sface_2021dec', ?, ?, ?, ?)
-                                """,
-                                (sid, vec.astype(np.float32).tobytes(), str(img_path), round(blur_score, 2), now),
-                            )
+                        det_img, target_face = self._detect_with_border_retry(detector, img)
+                        if target_face is not None:
+                            vec = recognizer_helper.extract_sface_embedding(det_img, target_face)
+                            if vec is not None:
+                                sface_embeddings_by_student.setdefault(sid, []).append(vec)
+                                blur_score = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+                                conn.execute(
+                                    """
+                                    INSERT INTO face_embeddings (
+                                        student_id, model_name, embedding, sample_path, quality_score, created_at
+                                    ) VALUES (?, 'sface_2021dec', ?, ?, ?, ?)
+                                    """,
+                                    (sid, vec.astype(np.float32).tobytes(), str(img_path), round(blur_score, 2), now),
+                                )
 
                 conn.execute(
                     """
@@ -129,7 +187,7 @@ class ModelTrainer:
 
         lbph_trained = False
         lbph_file = self.models_dir / "trainer.yml"
-        if lbph_faces:
+        if lbph_faces and hasattr(cv2, "face"):
             try:
                 lbph = cv2.face.LBPHFaceRecognizer_create()
                 lbph.train(lbph_faces, np.array(lbph_labels, dtype=np.int32))
@@ -148,7 +206,7 @@ class ModelTrainer:
                 target_id="sface+lbph",
                 details=(
                     f"Trained on {processed_samples} samples across "
-                    f"{len(set(lbph_labels))} student(s). "
+                    f"{len(set(lbph_labels))} student(s) (synced profiles: {synced_profiles}). "
                     f"Holdout accuracy={eval_metrics['holdout_accuracy_pct']}%"
                 ),
                 admin_id=actor.get("admin_id"),
@@ -156,6 +214,7 @@ class ModelTrainer:
 
         return {
             "students_trained": len(set(lbph_labels)),
+            "synced_profiles": synced_profiles,
             "total_samples": processed_samples,
             "sface_embeddings": sum(len(v) for v in sface_embeddings_by_student.values()),
             "lbph_trained": lbph_trained,

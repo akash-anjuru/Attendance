@@ -5,14 +5,13 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-import pandas as pd
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 
 def export_dataframe_to_excel(
-    df: pd.DataFrame,
+    df: Any,
     summary: dict[str, Any],
     output_path: Path | str,
 ) -> Path:

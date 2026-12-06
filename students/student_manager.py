@@ -134,7 +134,13 @@ class StudentManager:
         if profile_photo_bytes:
             ext = profile_photo_ext if profile_photo_ext.startswith(".") else f".{profile_photo_ext}"
             target_photo = self.profiles_dir / f"student_{sid}{ext.lower()}"
-            target_photo.write_bytes(profile_photo_bytes)
+            from recognition.face_detector import decode_image_bytes
+            decoded_bgr = decode_image_bytes(profile_photo_bytes)
+            if decoded_bgr is not None:
+                import cv2
+                cv2.imwrite(str(target_photo), decoded_bgr)
+            else:
+                target_photo.write_bytes(profile_photo_bytes)
             photo_path = str(target_photo)
 
         self.db.execute(
@@ -203,7 +209,13 @@ class StudentManager:
         if profile_photo_bytes:
             ext = profile_photo_ext if profile_photo_ext.startswith(".") else f".{profile_photo_ext}"
             target_photo = self.profiles_dir / f"student_{sid}{ext.lower()}"
-            target_photo.write_bytes(profile_photo_bytes)
+            from recognition.face_detector import decode_image_bytes
+            decoded_bgr = decode_image_bytes(profile_photo_bytes)
+            if decoded_bgr is not None:
+                import cv2
+                cv2.imwrite(str(target_photo), decoded_bgr)
+            else:
+                target_photo.write_bytes(profile_photo_bytes)
             photo_path = str(target_photo)
 
         consent_val = existing["biometric_consent"]

@@ -1,14 +1,14 @@
-"""Pandas-backed attendance KPIs, trends, and low-attendance analytics."""
+"""SQLite + pure-Python attendance KPIs, trends, and low-attendance analytics."""
 
 from __future__ import annotations
 
+from collections import defaultdict
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
-import pandas as pd
-
 from attendance.attendance_rules import AttendanceRules
 from database.database import DatabaseManager
+from reports.table_frame import TableFrame
 
 
 class AttendanceAnalytics:
@@ -36,24 +36,31 @@ class AttendanceAnalytics:
             "SELECT student_id, mode, status FROM attendance WHERE date = ?",
             (today,),
         )
-        df = pd.DataFrame(rows) if rows else pd.DataFrame(columns=["student_id", "mode", "status"])
 
-        if df.empty:
-            present_ids: set[int] = set()
-            late_ids: set[int] = set()
-            leave_ids: set[int] = set()
-            explicit_absent_ids: set[int] = set()
-            total_entries = 0
-            total_exits = 0
-        else:
-            present_ids = set(df[df["status"].isin(["Present", "Late"])]["student_id"].tolist())
-            late_ids = set(df[df["status"] == "Late"]["student_id"].tolist())
-            leave_ids = set(df[df["status"] == "Leave"]["student_id"].tolist())
-            explicit_absent_ids = set(df[df["status"] == "Absent"]["student_id"].tolist())
-            total_entries = int((df["mode"] == "Entry").sum())
-            total_exits = int((df["mode"] == "Exit").sum())
+        present_ids: set[int] = set()
+        late_ids: set[int] = set()
+        leave_ids: set[int] = set()
+        explicit_absent_ids: set[int] = set()
+        total_entries = 0
+        total_exits = 0
 
-        # Only count unrecorded students as absent if all active sessions have ended
+        for row in rows:
+            sid = int(row["student_id"])
+            status = row["status"]
+            mode = row["mode"]
+            if status in ("Present", "Late"):
+                present_ids.add(sid)
+            if status == "Late":
+                late_ids.add(sid)
+            if status == "Leave":
+                leave_ids.add(sid)
+            if status == "Absent":
+                explicit_absent_ids.add(sid)
+            if mode == "Entry":
+                total_entries += 1
+            elif mode == "Exit":
+                total_exits += 1
+
         active_sessions = self.rules.list_sessions(only_active=True)
         all_sessions_ended = bool(active_sessions) and all(
             self.rules.has_session_ended(s, today) for s in active_sessions
@@ -92,15 +99,12 @@ class AttendanceAnalytics:
             GROUP BY date, student_id
             """
         )
-        if not rows:
+        countable = [int(r["attended"]) for r in rows if int(r["countable"]) == 1]
+        if not countable:
             return 0.0
-        df = pd.DataFrame(rows)
-        countable_df = df[df["countable"] == 1]
-        if countable_df.empty:
-            return 0.0
-        return round(float(countable_df["attended"].mean()) * 100.0, 2)
+        return round((sum(countable) / len(countable)) * 100.0, 2)
 
-    def get_recent_activity(self, limit: int = 15) -> pd.DataFrame:
+    def get_recent_activity(self, limit: int = 15) -> TableFrame:
         """Return recent check-ins and attendance events."""
         rows = self.db.fetchall(
             """
@@ -116,13 +120,16 @@ class AttendanceAnalytics:
             """,
             (limit,),
         )
-        return pd.DataFrame(rows)
+        return TableFrame(
+            rows,
+            columns=["Date", "Time", "Student ID", "Name", "Department", "Mode", "Status", "Liveness"],
+        )
 
     def _load_daily_student_statuses(
         self,
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
-    ) -> pd.DataFrame:
+    ) -> list[dict[str, Any]]:
         """Collapse multiple Entry/Exit rows into one daily status per student per date."""
         clauses = ["1=1"]
         params: list[Any] = []
@@ -134,7 +141,7 @@ class AttendanceAnalytics:
             params.append(end_date)
         where_sql = " AND ".join(clauses)
 
-        rows = self.db.fetchall(
+        return self.db.fetchall(
             f"""
             SELECT a.date, a.student_id, s.full_name,
                    COALESCE(d.name, 'General') AS department_name,
@@ -152,83 +159,84 @@ class AttendanceAnalytics:
             """,
             tuple(params),
         )
-        return pd.DataFrame(rows)
 
-    def get_daily_trend(self, days: int = 14) -> pd.DataFrame:
+    @staticmethod
+    def _pivot_buckets(rows: list[dict[str, Any]], key_fn, key_name: str) -> TableFrame:
+        buckets: dict[str, dict[str, int]] = defaultdict(
+            lambda: {"Present": 0, "Late": 0, "Absent": 0, "Leave": 0}
+        )
+        for row in rows:
+            b_key = key_fn(row["date"])
+            st_val = row["daily_status"]
+            if st_val in buckets[b_key]:
+                buckets[b_key][st_val] += 1
+
+        out = []
+        for k in sorted(buckets.keys()):
+            item = {key_name: k}
+            item.update(buckets[k])
+            out.append(item)
+        return TableFrame(out, columns=[key_name, "Present", "Late", "Absent", "Leave"])
+
+    def get_daily_trend(self, days: int = 14) -> TableFrame:
         """Daily counts by status over the last `days` calendar days."""
         end_dt = datetime.now().date()
         start_dt = end_dt - timedelta(days=days - 1)
-        df = self._load_daily_student_statuses(start_dt.isoformat(), end_dt.isoformat())
-        if df.empty:
-            return pd.DataFrame(columns=["date", "Present", "Late", "Absent", "Leave"])
+        rows = self._load_daily_student_statuses(start_dt.isoformat(), end_dt.isoformat())
+        return self._pivot_buckets(rows, lambda d: d, "date")
 
-        pivot = (
-            df.groupby(["date", "daily_status"])["student_id"]
-            .nunique()
-            .unstack(fill_value=0)
-            .reset_index()
-        )
-        for col in ("Present", "Late", "Absent", "Leave"):
-            if col not in pivot.columns:
-                pivot[col] = 0
-        return pivot.sort_values("date")
-
-    def get_weekly_trend(self, weeks: int = 8) -> pd.DataFrame:
+    def get_weekly_trend(self, weeks: int = 8) -> TableFrame:
         """Weekly aggregated counts by status."""
         end_dt = datetime.now().date()
         start_dt = end_dt - timedelta(weeks=weeks)
-        df = self._load_daily_student_statuses(start_dt.isoformat(), end_dt.isoformat())
-        if df.empty:
-            return pd.DataFrame(columns=["week", "Present", "Late", "Absent", "Leave"])
+        rows = self._load_daily_student_statuses(start_dt.isoformat(), end_dt.isoformat())
 
-        df["dt"] = pd.to_datetime(df["date"])
-        df["week"] = df["dt"].dt.to_period("W").apply(lambda p: p.start_time.strftime("%Y-%m-%d"))
-        pivot = (
-            df.groupby(["week", "daily_status"])["student_id"]
-            .count()
-            .unstack(fill_value=0)
-            .reset_index()
-        )
-        for col in ("Present", "Late", "Absent", "Leave"):
-            if col not in pivot.columns:
-                pivot[col] = 0
-        return pivot.sort_values("week")
+        def week_start(date_str: str) -> str:
+            dt = datetime.strptime(date_str, "%Y-%m-%d").date()
+            return (dt - timedelta(days=dt.weekday())).isoformat()
 
-    def get_monthly_trend(self, months: int = 6) -> pd.DataFrame:
+        return self._pivot_buckets(rows, week_start, "week")
+
+    def get_monthly_trend(self, months: int = 6) -> TableFrame:
         """Monthly aggregated counts by status."""
         end_dt = datetime.now().date()
         start_dt = (end_dt.replace(day=1) - timedelta(days=31 * max(1, months - 1))).replace(day=1)
-        df = self._load_daily_student_statuses(start_dt.isoformat(), end_dt.isoformat())
-        if df.empty:
-            return pd.DataFrame(columns=["month", "Present", "Late", "Absent", "Leave"])
+        rows = self._load_daily_student_statuses(start_dt.isoformat(), end_dt.isoformat())
+        return self._pivot_buckets(rows, lambda d: d[:7], "month")
 
-        df["month"] = df["date"].str.slice(0, 7)
-        pivot = (
-            df.groupby(["month", "daily_status"])["student_id"]
-            .count()
-            .unstack(fill_value=0)
-            .reset_index()
-        )
-        for col in ("Present", "Late", "Absent", "Leave"):
-            if col not in pivot.columns:
-                pivot[col] = 0
-        return pivot.sort_values("month")
-
-    def get_department_summary(self) -> pd.DataFrame:
+    def get_department_summary(self) -> TableFrame:
         """Attendance percentage grouped by department."""
-        df = self._load_daily_student_statuses()
-        if df.empty:
-            return pd.DataFrame(columns=["department_name", "Present", "Late", "Absent", "Attendance %"])
+        rows = self._load_daily_student_statuses()
+        if not rows:
+            return TableFrame([], columns=["department_name", "Present", "Late", "Absent", "Leave", "Attendance %"])
 
-        grp = df.groupby(["department_name", "daily_status"])["student_id"].count().unstack(fill_value=0).reset_index()
-        for col in ("Present", "Late", "Absent", "Leave"):
-            if col not in grp.columns:
-                grp[col] = 0
-        denom = (grp["Present"] + grp["Late"] + grp["Absent"]).replace(0, 1)
-        grp["Attendance %"] = ((grp["Present"] + grp["Late"]) / denom * 100.0).round(2)
-        return grp.sort_values("Attendance %", ascending=False)
+        grp: dict[str, dict[str, int]] = defaultdict(
+            lambda: {"Present": 0, "Late": 0, "Absent": 0, "Leave": 0}
+        )
+        for row in rows:
+            dept = row["department_name"]
+            st_val = row["daily_status"]
+            if st_val in grp[dept]:
+                grp[dept][st_val] += 1
 
-    def get_student_percentages(self, low_threshold: float = 75.0) -> pd.DataFrame:
+        out = []
+        for dept, counts in grp.items():
+            denom = counts["Present"] + counts["Late"] + counts["Absent"]
+            pct = round(((counts["Present"] + counts["Late"]) / denom) * 100.0, 2) if denom > 0 else 0.0
+            out.append(
+                {
+                    "department_name": dept,
+                    "Present": counts["Present"],
+                    "Late": counts["Late"],
+                    "Absent": counts["Absent"],
+                    "Leave": counts["Leave"],
+                    "Attendance %": pct,
+                }
+            )
+        out.sort(key=lambda r: r["Attendance %"], reverse=True)
+        return TableFrame(out, columns=["department_name", "Present", "Late", "Absent", "Leave", "Attendance %"])
+
+    def get_student_percentages(self, low_threshold: float = 75.0) -> TableFrame:
         """Compute attendance percentage per active student and flag low attendance."""
         students = self.db.fetchall(
             """
@@ -239,34 +247,37 @@ class AttendanceAnalytics:
             ORDER BY s.student_id ASC
             """
         )
+        cols = [
+            "Student ID",
+            "Name",
+            "Department",
+            "Present",
+            "Late",
+            "Absent",
+            "Leave",
+            "Total Sessions",
+            "Attendance %",
+            "Low Alert",
+        ]
         if not students:
-            return pd.DataFrame(
-                columns=[
-                    "Student ID",
-                    "Name",
-                    "Department",
-                    "Present",
-                    "Late",
-                    "Absent",
-                    "Leave",
-                    "Total Sessions",
-                    "Attendance %",
-                    "Low Alert",
-                ]
-            )
+            return TableFrame([], columns=cols)
 
-        df_status = self._load_daily_student_statuses()
-        rows_out: list[dict[str, Any]] = []
+        daily_rows = self._load_daily_student_statuses()
+        by_student: dict[int, list[str]] = defaultdict(list)
+        for r in daily_rows:
+            by_student[int(r["student_id"])].append(r["daily_status"])
+
+        out = []
         for stu in students:
-            sid = stu["student_id"]
-            sub = df_status[df_status["student_id"] == sid] if not df_status.empty else pd.DataFrame()
-            p = int((sub["daily_status"] == "Present").sum()) if not sub.empty else 0
-            l = int((sub["daily_status"] == "Late").sum()) if not sub.empty else 0
-            a = int((sub["daily_status"] == "Absent").sum()) if not sub.empty else 0
-            lv = int((sub["daily_status"] == "Leave").sum()) if not sub.empty else 0
+            sid = int(stu["student_id"])
+            statuses = by_student.get(sid, [])
+            p = sum(1 for s in statuses if s == "Present")
+            l = sum(1 for s in statuses if s == "Late")
+            a = sum(1 for s in statuses if s == "Absent")
+            lv = sum(1 for s in statuses if s == "Leave")
             denom = p + l + a
             pct = round(((p + l) / denom) * 100.0, 2) if denom > 0 else 100.0
-            rows_out.append(
+            out.append(
                 {
                     "Student ID": sid,
                     "Name": stu["full_name"],
@@ -280,4 +291,4 @@ class AttendanceAnalytics:
                     "Low Alert": denom > 0 and pct < low_threshold,
                 }
             )
-        return pd.DataFrame(rows_out)
+        return TableFrame(out, columns=cols)

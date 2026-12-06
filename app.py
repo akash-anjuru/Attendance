@@ -1,40 +1,37 @@
-"""AI-Powered Smart Attendance Management System — Futuristic Glassmorphism UI."""
+"""AI-Powered Smart Attendance Management System — FastAPI Backend & Vercel Entrypoint."""
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
+import json
+import secrets
 import time
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
 import cv2
-import numpy as np
-import pandas as pd
-import plotly.graph_objects as go
-import streamlit as st
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
 import config
 from attendance import AttendanceManager, AttendanceRules
-from authentication import AuthService, has_permission
-from dashboard import (
-    AttendanceAnalytics,
-    build_daily_trend_chart,
-    build_department_chart,
-    build_monthly_trend_chart,
-    build_status_breakdown_chart,
-    build_weekly_trend_chart,
-)
+from authentication import AuthService, ROLE_PERMISSIONS, has_permission
+from dashboard import AttendanceAnalytics
 from database import create_backup, initialize_database, list_backups, restore_backup
 from recognition import (
     FaceDetector,
     FaceRecognizer,
-    LivenessVerifier,
     ModelTrainer,
     ensure_models_available,
     get_model_status,
 )
-from recognition.camera_stream import CameraStream, annotate_recognition_frame
 from recognition.face_capture import FaceCaptureSession
+from recognition.face_detector import decode_image_bytes
 from recognition.liveness import LIVENESS_LIMITATIONS
 from reports import (
     REPORT_TYPES,
@@ -43,54 +40,122 @@ from reports import (
     export_dataframe_to_pdf,
 )
 from students import StudentManager
-from ui import (
-    add_notification,
-    apply_custom_styles,
-    ensure_session_notifications,
-    render_camera_status_pill,
-    render_hologram_scanner,
-    render_kpi_card,
-    render_notification_panel,
-    render_page_header,
-    render_recognized_subject_card,
+
+COOKIE_NAME = "sa_session"
+_LAST_UNKNOWN_LOG_TS = 0.0
+
+app = FastAPI(
+    title="AI Smart Attendance Management System",
+    version="2.0.0",
+    docs_url="/api/docs",
+    redoc_url=None,
 )
 
-st.set_page_config(
-    page_title="AI Smart Attendance Management System",
-    page_icon="🛡️",
-    layout="wide",
-    initial_sidebar_state="expanded",
-)
+# Initialize database & services lazily per process (Vercel-safe /tmp fallback)
+_SERVICES: Optional[dict[str, Any]] = None
 
 
-@st.cache_resource
 def get_services() -> dict[str, Any]:
-    """Initialize database and core service managers once per server process."""
-    print(
-        "\n[Smart Attendance AI] Live Frontend Preview Enabled (runOnSave=true).\n"
-        "  - Normal UI edits (app.py, ui/*.py, dashboard/dashboard.py) reload automatically on save.\n"
-        "  - Restart required (Ctrl+C, then 'python -m streamlit run app.py') ONLY if you edit:\n"
-        "    .streamlit/config.toml, config.py, @st.cache_resource services, or backend modules.\n",
-        flush=True,
+    """Return initialized database and domain service managers."""
+    global _SERVICES
+    if _SERVICES is None:
+        db = initialize_database()
+        _SERVICES = {
+            "db": db,
+            "auth": AuthService(db),
+            "students": StudentManager(db),
+            "attendance": AttendanceManager(db),
+            "rules": AttendanceRules(db),
+            "analytics": AttendanceAnalytics(db),
+            "reports": ReportGenerator(db),
+            "trainer": ModelTrainer(db),
+        }
+    return _SERVICES
+
+
+def _get_session_secret(db) -> str:
+    """Return persistent HMAC secret for signed session cookies."""
+    import os
+
+    env_secret = os.environ.get("APP_SECRET_KEY", "").strip()
+    if env_secret:
+        return env_secret
+    stored = db.get_setting("session_secret", "")
+    if stored:
+        return stored
+    generated = secrets.token_hex(32)
+    db.set_setting("session_secret", generated)
+    return generated
+
+
+def _sign_session_token(payload: dict[str, Any], secret: str) -> str:
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    b64 = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    sig = hmac.new(secret.encode("utf-8"), b64.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{b64}.{sig}"
+
+
+def _verify_session_token(token: str, secret: str) -> Optional[dict[str, Any]]:
+    if not token or "." not in token:
+        return None
+    b64, sig = token.split(".", 1)
+    expected_sig = hmac.new(secret.encode("utf-8"), b64.encode("ascii"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected_sig):
+        return None
+    try:
+        padded = b64 + "=" * (-len(b64) % 4)
+        data = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        if int(data.get("exp", 0)) < int(time.time()):
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def get_current_admin(request: Request) -> dict[str, Any]:
+    """FastAPI dependency validating signed session cookie and active admin record."""
+    services = get_services()
+    db = services["db"]
+    token = request.cookies.get(COOKIE_NAME, "")
+    secret = _get_session_secret(db)
+    data = _verify_session_token(token, secret)
+    if data is None:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+
+    admin = db.fetchone(
+        """
+        SELECT admin_id, username, full_name, role, is_active, created_at, last_login_at
+        FROM admins
+        WHERE admin_id = ?
+        """,
+        (int(data["admin_id"]),),
     )
-    db = initialize_database()
-    return {
-        "db": db,
-        "auth": AuthService(db),
-        "students": StudentManager(db),
-        "attendance": AttendanceManager(db),
-        "rules": AttendanceRules(db),
-        "analytics": AttendanceAnalytics(db),
-        "reports": ReportGenerator(db),
-        "trainer": ModelTrainer(db),
-    }
+    if admin is None or not admin["is_active"]:
+        raise HTTPException(status_code=401, detail="Session expired or account disabled.")
+    return admin
 
 
-def _load_vision_engine(db) -> tuple[FaceDetector, FaceRecognizer]:
-    """Instantiate detector and recognizer using current admin settings."""
+def require_perm(permission: str):
+    """Dependency factory enforcing RBAC permission checks."""
+
+    def _checker(admin: dict[str, Any] = Depends(get_current_admin)) -> dict[str, Any]:
+        if not has_permission(admin.get("role", ""), permission):
+            raise HTTPException(status_code=403, detail=f"Permission denied ({permission} required).")
+        return admin
+
+    return _checker
+
+
+def _load_vision_engine(services: dict[str, Any]) -> tuple[FaceDetector, FaceRecognizer]:
+    """Load detector & recognizer, ensuring models and pending profile enrollments are synced."""
+    db = services["db"]
     backend = db.get_setting("recognition_backend", "sface")
+    if backend == "sface":
+        ensure_models_available(("yunet", "sface"))
+
     sface_thresh = float(db.get_setting("sface_cosine_threshold", str(config.SFACE_COSINE_THRESHOLD)))
     lbph_thresh = float(db.get_setting("lbph_confidence_threshold", str(config.LBPH_CONFIDENCE_THRESHOLD)))
+
     detector = FaceDetector(prefer_yunet=(backend == "sface"))
     recognizer = FaceRecognizer(
         db,
@@ -98,1497 +163,874 @@ def _load_vision_engine(db) -> tuple[FaceDetector, FaceRecognizer]:
         sface_threshold=sface_thresh,
         lbph_threshold=lbph_thresh,
     )
+
+    # Auto-heal: if consented students have un-indexed profile photos or dataset folders, train now
+    pending_sync = db.fetchone(
+        """
+        SELECT 1 FROM students s
+        WHERE s.is_active = 1
+          AND s.biometric_consent = 1
+          AND (s.profile_photo_path != '' OR s.face_enrolled = 1)
+          AND NOT EXISTS (
+              SELECT 1 FROM face_embeddings fe WHERE fe.student_id = s.student_id
+          )
+        LIMIT 1
+        """
+    )
+    if pending_sync is not None:
+        services["trainer"].train_all()
+        recognizer.reload_gallery()
+
     return detector, recognizer
 
 
-# =============================== Authentication ===============================
-def render_login_screen(auth: AuthService, db) -> None:
-    """Render futuristic glassmorphism administrator login gate."""
-    institution = db.get_setting("institution_name", config.DEFAULT_INSTITUTION_NAME)
-    _, col_mid, _ = st.columns([0.9, 1.35, 0.9])
-    with col_mid:
-        render_hologram_scanner(
-            state="scanning",
-            liveness_text="BIOMETRIC ACCESS CONTROL // AUTHENTICATION REQUIRED",
-            height=225,
-        )
-        st.markdown(
-            f"""
-            <div class="page-banner" style="text-align:center; justify-content:center; border-left:none; border-top:3px solid {config.THEME['cyan']};">
-                <div>
-                    <h2>AI Smart Attendance Management System</h2>
-                    <p>{institution}</p>
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-        with st.form("admin_login_form", clear_on_submit=False):
-            username = st.text_input("Administrator Username", placeholder="Enter admin username")
-            password = st.text_input("Password", type="password", placeholder="Enter password")
-            submitted = st.form_submit_button("Sign In to Command Center", type="primary", use_container_width=True)
-
-            if submitted:
-                user = auth.authenticate(username, password)
-                if user is not None:
-                    st.session_state["admin_user"] = user
-                    add_notification(f"Signed in as {user['username']} ({user['role']})", "success")
-                    st.rerun()
-                else:
-                    st.error("Invalid username, inactive account, or incorrect password.")
-
-        st.info("Default initial account: `admin` / `Admin@123`. Change your password in Admin Settings after login.")
+def _decode_base64_image(data_url_or_b64: str) -> Optional[Any]:
+    """Decode a base64 image string (optionally with data:image/... prefix)."""
+    if not data_url_or_b64:
+        return None
+    raw_b64 = data_url_or_b64.split(",", 1)[-1].strip()
+    try:
+        raw_bytes = base64.b64decode(raw_b64)
+    except Exception:
+        return None
+    return decode_image_bytes(raw_bytes)
 
 
-# =============================== 1. Dashboard =================================
-def render_dashboard_page(services: dict[str, Any]) -> None:
+# Mount static directories when present
+if config.STATIC_DIR.exists():
+    app.mount("/static", StaticFiles(directory=str(config.STATIC_DIR)), name="static")
+if config.ASSETS_DIR.exists():
+    app.mount("/assets", StaticFiles(directory=str(config.ASSETS_DIR)), name="assets")
+
+
+# =============================== Pydantic Schemas =============================
+class LoginPayload(BaseModel):
+    username: str
+    password: str
+
+
+class ChangePasswordPayload(BaseModel):
+    current_password: str
+    new_password: str
+
+
+class CreateAdminPayload(BaseModel):
+    username: str
+    full_name: str
+    password: str
+    role: str
+
+
+class AdminActivePayload(BaseModel):
+    is_active: bool
+
+
+class DepartmentPayload(BaseModel):
+    code: str
+    name: str
+
+
+class RecognitionFramePayload(BaseModel):
+    image_base64: str
+    mode: str = "Entry"
+    session_id: Optional[int] = None
+    require_liveness: bool = True
+    liveness_verified: bool = False
+    liveness_failed: bool = False
+    blink_count: int = 0
+    yaw_deg: float = 0.0
+
+
+class EnrollBase64Payload(BaseModel):
+    images_base64: list[str]
+    replace_existing: bool = True
+
+
+class OverridePayload(BaseModel):
+    student_id: int
+    date_str: str
+    status: str
+    mode: str = "Manual"
+    session_id: Optional[int] = None
+    time_str: Optional[str] = None
+    reason: str
+
+
+class FinalizePayload(BaseModel):
+    target_date: str
+    session_id: Optional[int] = None
+
+
+class SessionPayload(BaseModel):
+    session_id: Optional[int] = None
+    name: str
+    start_time: str
+    late_cutoff_time: str
+    end_time: str
+    require_entry_before_exit: bool = True
+    is_active: bool = True
+
+
+class RestorePayload(BaseModel):
+    backup_path: str
+
+
+# ================================= Frontend ===================================
+@app.get("/", response_class=HTMLResponse)
+def serve_frontend() -> HTMLResponse:
+    """Serve the modern dark-glassmorphism web dashboard."""
+    index_path = config.STATIC_DIR / "index.html"
+    if not index_path.exists():
+        return HTMLResponse("<h1>Smart Attendance AI</h1><p>Frontend static/index.html missing.</p>")
+    return HTMLResponse(index_path.read_text(encoding="utf-8"))
+
+
+@app.get("/api/health")
+def health_check() -> dict[str, Any]:
+    """Health check endpoint."""
+    services = get_services()
+    inst = services["db"].get_setting("institution_name", config.DEFAULT_INSTITUTION_NAME)
+    return {
+        "status": "ok",
+        "environment": "vercel" if config.IS_VERCEL else "local",
+        "institution_name": inst,
+    }
+
+
+# ================================== Auth API ==================================
+@app.post("/api/auth/login")
+def api_login(payload: LoginPayload, response: Response) -> dict[str, Any]:
+    services = get_services()
+    user = services["auth"].authenticate(payload.username, payload.password)
+    if user is None:
+        raise HTTPException(status_code=401, detail="Invalid username, inactive account, or incorrect password.")
+
+    secret = _get_session_secret(services["db"])
+    token = _sign_session_token(
+        {"admin_id": user["admin_id"], "username": user["username"], "exp": int(time.time()) + 43200},
+        secret,
+    )
+    response.set_cookie(
+        key=COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        max_age=43200,
+    )
+    return {
+        "user": user,
+        "permissions": sorted(ROLE_PERMISSIONS.get(user["role"], set())),
+    }
+
+
+@app.post("/api/auth/logout")
+def api_logout(request: Request, response: Response) -> dict[str, str]:
+    services = get_services()
+    token = request.cookies.get(COOKIE_NAME, "")
+    secret = _get_session_secret(services["db"])
+    data = _verify_session_token(token, secret)
+    if data:
+        admin = services["db"].fetchone("SELECT * FROM admins WHERE admin_id = ?", (int(data["admin_id"]),))
+        services["auth"].logout(admin)
+    response.delete_cookie(COOKIE_NAME)
+    return {"message": "Signed out."}
+
+
+@app.get("/api/auth/me")
+def api_me(admin: dict[str, Any] = Depends(get_current_admin)) -> dict[str, Any]:
+    services = get_services()
+    return {
+        "user": admin,
+        "permissions": sorted(ROLE_PERMISSIONS.get(admin["role"], set())),
+        "institution_name": services["db"].get_setting("institution_name", config.DEFAULT_INSTITUTION_NAME),
+        "is_vercel": config.IS_VERCEL,
+    }
+
+
+@app.post("/api/auth/change-password")
+def api_change_password(
+    payload: ChangePasswordPayload,
+    admin: dict[str, Any] = Depends(get_current_admin),
+) -> dict[str, str]:
+    ok, msg = get_services()["auth"].change_password(
+        admin["admin_id"], payload.current_password, payload.new_password
+    )
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    return {"message": msg}
+
+
+@app.get("/api/admins")
+def api_list_admins(admin: dict[str, Any] = Depends(require_perm("manage_admins"))) -> list[dict[str, Any]]:
+    return get_services()["auth"].list_admins()
+
+
+@app.post("/api/admins")
+def api_create_admin(
+    payload: CreateAdminPayload,
+    admin: dict[str, Any] = Depends(require_perm("manage_admins")),
+) -> dict[str, str]:
+    ok, msg = get_services()["auth"].create_admin(
+        admin, payload.username, payload.full_name, payload.password, payload.role
+    )
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    return {"message": msg}
+
+
+@app.patch("/api/admins/{target_id}")
+def api_toggle_admin(
+    target_id: int,
+    payload: AdminActivePayload,
+    admin: dict[str, Any] = Depends(require_perm("manage_admins")),
+) -> dict[str, str]:
+    ok, msg = get_services()["auth"].set_admin_active(admin, target_id, payload.is_active)
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    return {"message": msg}
+
+
+@app.get("/api/audit-logs")
+def api_audit_logs(
+    limit: int = Query(150, ge=1, le=500),
+    admin: dict[str, Any] = Depends(require_perm("view_audit_logs")),
+) -> list[dict[str, Any]]:
+    return get_services()["auth"].get_audit_logs(limit=limit)
+
+
+# ================================ Dashboard API ===============================
+@app.get("/api/dashboard/overview")
+def api_dashboard_overview(admin: dict[str, Any] = Depends(require_perm("view_dashboard"))) -> dict[str, Any]:
+    services = get_services()
     db = services["db"]
     analytics: AttendanceAnalytics = services["analytics"]
-    render_page_header(
-        "Executive AI Command Dashboard",
-        "Live biometric attendance telemetry, daily/weekly/monthly trends, and department analytics.",
-        badge_text="LIVE TELEMETRY",
-    )
 
     kpis = analytics.get_dashboard_kpis()
     low_thresh = float(db.get_setting("low_attendance_threshold", str(config.DEFAULT_LOW_ATTENDANCE_PCT)))
+    pct_table = analytics.get_student_percentages(low_threshold=low_thresh).to_records()
+    alerts = [r for r in pct_table if r["Low Alert"]]
 
-    c1, c2, c3, c4, c5 = st.columns(5)
-    with c1:
-        render_kpi_card(
-            "Registered Students",
-            str(kpis["total_students"]),
-            f"{kpis['enrolled_students']} face-enrolled",
-            config.THEME["accent"],
-        )
-    with c2:
-        render_kpi_card(
-            "Present Today",
-            str(kpis["present_today"]),
-            f"{kpis['late_today']} late arrival(s)",
-            config.THEME["success"],
-        )
-    with c3:
-        absent_note = "Session ended" if kpis["sessions_ended"] else "Session in progress"
-        render_kpi_card(
-            "Absent Today",
-            str(kpis["absent_today"]),
-            absent_note,
-            config.THEME["danger"],
-        )
-    with c4:
-        render_kpi_card(
-            "Entry / Exit Today",
-            f"{kpis['total_entries']} / {kpis['total_exits']}",
-            f"{kpis['leave_today']} on leave",
-            config.THEME["cyan"],
-        )
-    with c5:
-        render_kpi_card(
-            "Attendance Rate",
-            f"{kpis['overall_attendance_pct']:.1f}%",
-            f"Alert threshold < {low_thresh:.0f}%",
-            config.THEME["warn"],
-        )
-
-    col_a, col_b = st.columns([1.5, 1])
-    with col_a:
-        daily_df = analytics.get_daily_trend(days=14)
-        st.plotly_chart(build_daily_trend_chart(daily_df), use_container_width=True)
-    with col_b:
-        st.plotly_chart(build_status_breakdown_chart(kpis), use_container_width=True)
-
-    col_c, col_d = st.columns(2)
-    with col_c:
-        weekly_df = analytics.get_weekly_trend(weeks=8)
-        st.plotly_chart(build_weekly_trend_chart(weekly_df), use_container_width=True)
-    with col_d:
-        monthly_df = analytics.get_monthly_trend(months=6)
-        st.plotly_chart(build_monthly_trend_chart(monthly_df), use_container_width=True)
-
-    col_e, col_f = st.columns([1.1, 1.2])
-    with col_e:
-        dept_df = analytics.get_department_summary()
-        st.plotly_chart(build_department_chart(dept_df), use_container_width=True)
-    with col_f:
-        st.subheader("Low Attendance Alerts")
-        pct_df = analytics.get_student_percentages(low_threshold=low_thresh)
-        if pct_df.empty:
-            st.caption("No active students registered yet.")
-        else:
-            alerts_df = pct_df[pct_df["Low Alert"] == True]  # noqa: E712
-            if alerts_df.empty:
-                st.success(f"All students with recorded sessions meet >= {low_thresh:.0f}% attendance.")
-            else:
-                st.warning(f"{len(alerts_df)} student(s) below {low_thresh:.0f}% attendance threshold.")
-                st.dataframe(
-                    alerts_df[["Student ID", "Name", "Department", "Attendance %", "Absent"]],
-                    use_container_width=True,
-                    hide_index=True,
-                )
-
-    st.subheader("Live Attendance Activity")
-    recent_df = analytics.get_recent_activity(limit=15)
-    if recent_df.empty:
-        st.info("No attendance records yet. Run Face Recognition or record manual attendance.")
-    else:
-        st.dataframe(recent_df, use_container_width=True, hide_index=True)
+    return {
+        "kpis": kpis,
+        "low_threshold": low_thresh,
+        "daily_trend": analytics.get_daily_trend(days=14).to_records(),
+        "weekly_trend": analytics.get_weekly_trend(weeks=8).to_records(),
+        "monthly_trend": analytics.get_monthly_trend(months=6).to_records(),
+        "department_summary": analytics.get_department_summary().to_records(),
+        "low_attendance_alerts": alerts,
+        "recent_activity": analytics.get_recent_activity(limit=12).to_records(),
+        "pending_biometrics_count": max(0, kpis["total_students"] - kpis["enrolled_students"]),
+    }
 
 
-# =========================== 2. Face Recognition ==============================
-def _process_recognition_frame(
-    frame_bgr: np.ndarray,
-    detector: FaceDetector,
-    recognizer: FaceRecognizer,
-    liveness_verifier: Optional[LivenessVerifier],
-    attendance_mgr: AttendanceManager,
-    mode: str,
-    session_id: int,
-    require_liveness: bool,
-    camera_index: int,
-    save_unknown_snapshot: bool,
-    last_unknown_ts: dict[str, float],
-) -> tuple[np.ndarray, list[str], dict[str, Any]]:
-    """Run detection, recognition, liveness check, and return frame + events + HUD telemetry."""
+# ============================= Recognition API ================================
+@app.get("/api/recognition/status")
+def api_recognition_status(admin: dict[str, Any] = Depends(require_perm("run_recognition"))) -> dict[str, Any]:
+    services = get_services()
+    db = services["db"]
+    detector, recognizer = _load_vision_engine(services)
+    sessions = services["rules"].list_sessions(only_active=True)
+    pending = db.fetchall(
+        """
+        SELECT student_id, full_name, biometric_consent, sample_count, profile_photo_path
+        FROM students
+        WHERE is_active = 1 AND face_enrolled = 0
+        ORDER BY student_id ASC
+        """
+    )
+    return {
+        "detector_backend": detector.active_backend,
+        "recognizer_backend": recognizer.active_backend,
+        "enrolled_count": recognizer.enrolled_student_count,
+        "sface_threshold": recognizer.sface_threshold,
+        "lbph_threshold": recognizer.lbph_threshold,
+        "liveness_enabled": db.get_setting("liveness_enabled", "1") == "1",
+        "liveness_limitations": LIVENESS_LIMITATIONS,
+        "sessions": sessions,
+        "pending_students": pending,
+        "models": get_model_status(),
+    }
+
+
+@app.post("/api/recognition/frame")
+def api_recognition_frame(
+    payload: RecognitionFramePayload,
+    admin: dict[str, Any] = Depends(require_perm("run_recognition")),
+) -> dict[str, Any]:
+    global _LAST_UNKNOWN_LOG_TS
+    services = get_services()
+    db = services["db"]
+    attendance_mgr: AttendanceManager = services["attendance"]
+
+    frame_bgr = _decode_base64_image(payload.image_base64)
+    if frame_bgr is None:
+        raise HTTPException(status_code=400, detail="Invalid or unreadable camera frame.")
+
+    detector, recognizer = _load_vision_engine(services)
+    fh, fw = frame_bgr.shape[:2]
     faces = detector.detect(frame_bgr)
     results = [recognizer.recognize(frame_bgr, f) for f in faces]
 
-    liveness_status = None
-    if liveness_verifier is not None and require_liveness:
-        primary_face = max(faces, key=lambda f: f.bbox[2] * f.bbox[3]) if faces else None
-        liveness_status = liveness_verifier.process_frame(frame_bgr, primary_face)
+    session = services["rules"].get_session(payload.session_id)
+    session_id = int(session["session_id"]) if session else None
+    save_unknown_snap = db.get_setting("save_unknown_snapshots", "0") == "1"
+    cam_index = int(db.get_setting("camera_index", str(config.CAMERA_INDEX)))
 
-    events: list[str] = []
-    liveness_ok = True if not require_liveness else bool(liveness_status and liveness_status.verified)
+    holo_state = "scanning"
+    if payload.liveness_failed:
+        holo_state = "liveness_failed"
+    elif faces:
+        holo_state = "detected"
 
-    telemetry: dict[str, Any] = {
-        "holo_state": "scanning" if not faces else "detected",
-        "student_name": "",
-        "student_id": None,
-        "department": "",
-        "score_text": "",
-        "confidence_pct": 0.0,
-        "liveness_msg": liveness_status.message if liveness_status else "Scanning facial geometry...",
-        "blinks": liveness_status.blink_count if liveness_status else 0,
-        "yaw_deg": liveness_status.yaw_range_deg if liveness_status else 0.0,
-        "attendance_status": "",
-        "attendance_mode": mode,
-        "attendance_msg": "",
-    }
+    detections_out: list[dict[str, Any]] = []
+    events: list[dict[str, Any]] = []
+    primary_subject: Optional[dict[str, Any]] = None
+    best_confidence_pct = 0.0
+    best_score_text = f"BACKEND: {recognizer.active_backend.upper()}"
 
-    if liveness_status is not None and liveness_status.failed:
-        telemetry["holo_state"] = "liveness_failed"
-
-    for res in results:
+    for face_obj, res in zip(faces, results):
         if res.metric_name == "cosine_similarity":
-            conf_pct = max(0.0, min(1.0, float(res.score)))
-            score_label = f"Cosine Similarity: {res.score:.3f} (threshold >= {recognizer.sface_threshold:.2f})"
+            conf_pct = round(max(0.0, min(100.0, float(res.score) * 100.0)), 1)
+            score_text = f"Cosine Similarity: {res.score:.3f} (min {recognizer.sface_threshold:.2f})"
         elif res.metric_name == "lbph_distance":
-            conf_pct = max(0.0, min(1.0, (120.0 - float(res.score)) / 120.0))
-            score_label = f"LBPH Distance: {res.score:.1f} (threshold < {recognizer.lbph_threshold:.1f})"
+            conf_pct = round(max(0.0, min(100.0, ((120.0 - float(res.score)) / 120.0) * 100.0)), 1)
+            score_text = f"LBPH Distance: {res.score:.1f} (max {recognizer.lbph_threshold:.1f})"
         else:
             conf_pct = 0.0
-            score_label = "No model loaded"
+            score_text = "No recognition model loaded"
 
-        if conf_pct > telemetry["confidence_pct"]:
-            telemetry["confidence_pct"] = conf_pct
-            telemetry["score_text"] = score_label
+        if conf_pct >= best_confidence_pct:
+            best_confidence_pct = conf_pct
+            best_score_text = score_text
+
+        det_item = {
+            "bbox": list(res.bbox),
+            "landmarks_5pt": face_obj.landmarks_5pt,
+            "recognized": res.recognized,
+            "student_id": res.student_id,
+            "full_name": res.full_name,
+            "department_name": res.department_name,
+            "score": res.score,
+            "metric_name": res.metric_name,
+            "confidence_pct": conf_pct,
+            "score_text": score_text,
+        }
+        detections_out.append(det_item)
+
+        if payload.liveness_failed:
+            continue
 
         if res.recognized and res.student_id is not None:
-            telemetry["student_name"] = res.full_name
-            telemetry["student_id"] = res.student_id
-            telemetry["department"] = res.department_name
-
-            if not liveness_ok:
-                if not (liveness_status and liveness_status.failed):
-                    telemetry["holo_state"] = "detected"
+            if payload.require_liveness and not payload.liveness_verified:
+                primary_subject = det_item
+                holo_state = "detected"
                 continue
 
-            telemetry["holo_state"] = "verified"
+            holo_state = "verified"
             ok, msg, rec = attendance_mgr.mark_recognition_attendance(
                 student_id=res.student_id,
-                mode=mode,
+                mode=payload.mode,
                 session_id=session_id,
                 confidence=res.score,
                 recognition_model=res.backend,
-                liveness_verified=bool(liveness_status and liveness_status.verified),
-                require_liveness=require_liveness,
+                liveness_verified=payload.liveness_verified,
+                require_liveness=payload.require_liveness,
             )
-            telemetry["attendance_msg"] = msg
-            telemetry["attendance_status"] = (rec or {}).get("status", "Verified")
-            if ok:
-                events.append(f"SUCCESS: {msg}")
-                add_notification(msg, "success", show_toast=True)
-            elif "already recorded" in msg.lower():
-                if f"dup_{res.student_id}" not in st.session_state:
-                    st.session_state[f"dup_{res.student_id}"] = True
-                    add_notification(msg, "warning", show_toast=False)
-                events.append(f"INFO: {msg}")
-            else:
-                events.append(f"WARN: {msg}")
+            det_item["attendance_status"] = (rec or {}).get("status", "Verified")
+            det_item["attendance_message"] = msg
+            primary_subject = det_item
+            level = "success" if ok else ("info" if "already recorded" in msg.lower() else "warning")
+            events.append({"level": level, "message": msg, "marked": ok})
         else:
-            if not (liveness_status and liveness_status.failed):
-                telemetry["holo_state"] = "unknown"
+            if holo_state != "verified":
+                holo_state = "unknown"
             now_ts = time.time()
-            if now_ts - last_unknown_ts.get("ts", 0.0) >= 8.0:
-                last_unknown_ts["ts"] = now_ts
+            if now_ts - _LAST_UNKNOWN_LOG_TS >= 8.0:
+                _LAST_UNKNOWN_LOG_TS = now_ts
                 snap_path = ""
-                if save_unknown_snapshot:
+                if save_unknown_snap:
                     config.UNKNOWN_SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
                     snap_file = config.UNKNOWN_SNAPSHOTS_DIR / f"unknown_{datetime.now():%Y%m%d_%H%M%S}.jpg"
                     cv2.imwrite(str(snap_file), frame_bgr)
                     snap_path = str(snap_file)
                 attendance_mgr.log_unknown_face(
-                    camera_index=camera_index,
+                    camera_index=cam_index,
                     best_score=res.score,
                     model_name=res.backend,
                     snapshot_path=snap_path,
                 )
-                add_notification("Unknown face detected on camera.", "warning", show_toast=False)
-            events.append("ALERT: Unknown face detected (attendance not marked).")
-
-    annotated = annotate_recognition_frame(
-        frame_bgr,
-        results,
-        liveness=liveness_status,
-        detected_faces=faces,
-    )
-    return annotated, events, telemetry
-
-
-def _render_holo_in_slot(holo_slot, telemetry: dict[str, Any]) -> None:
-    """Render 3D hologram inside a placeholder slot."""
-    with holo_slot.container():
-        render_hologram_scanner(
-            state=telemetry["holo_state"],
-            student_name=telemetry["student_name"],
-            student_id=telemetry["student_id"],
-            department=telemetry["department"],
-            score_text=telemetry["score_text"],
-            liveness_text=telemetry["liveness_msg"],
-            height=340,
-        )
-
-
-def render_recognition_page(services: dict[str, Any], admin_user: dict[str, Any]) -> None:
-    db = services["db"]
-    rules: AttendanceRules = services["rules"]
-    attendance_mgr: AttendanceManager = services["attendance"]
-    trainer: ModelTrainer = services["trainer"]
-
-    render_page_header(
-        "3D AI Face Recognition Studio",
-        "Real-time YuNet + SFace recognition (with Haar + LBPH fallback), facial landmark mesh, and 3D holographic telemetry.",
-        badge_text="VISION ENGINE READY",
-    )
-
-    if not has_permission(admin_user["role"], "run_recognition"):
-        st.warning("Your role (`viewer`) does not have permission to operate live attendance capture.")
-        return
-
-    detector, recognizer = _load_vision_engine(db)
-    sessions = rules.list_sessions(only_active=True)
-    if not sessions:
-        st.error("No active attendance sessions found. Configure one in Admin Settings.")
-        return
-
-    # Top HUD Telemetry Strip
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Detector Backend", detector.active_backend.upper())
-    m2.metric("Recognizer Backend", recognizer.active_backend.upper())
-    m3.metric("Enrolled Gallery", f"{recognizer.enrolled_student_count} student(s)")
-    thresh_txt = (
-        f"Cosine >= {recognizer.sface_threshold:.2f}"
-        if recognizer.active_backend == "sface"
-        else f"LBPH < {recognizer.lbph_threshold:.1f}"
-    )
-    m4.metric("Active Threshold", thresh_txt)
-
-    if recognizer.enrolled_student_count == 0:
-        st.warning("No enrolled face embeddings/models loaded yet. Enroll a student and train the model first.")
-
-    with st.expander("Experimental Liveness Notice & Known Limitations", expanded=False):
-        st.info(LIVENESS_LIMITATIONS)
-
-    if "recog_running" not in st.session_state:
-        st.session_state["recog_running"] = False
-
-    cam_col, hud_col = st.columns([1.65, 1.0])
-
-    # Controls inside HUD column (top)
-    with hud_col:
-        st.subheader("3D Biometric Hologram")
-        holo_slot = st.empty()
-        subject_slot = st.empty()
-
-        st.markdown("#### Session & Scanner Controls")
-        session_map = {f"{s['name']} ({s['start_time']}–{s['end_time']})": s["session_id"] for s in sessions}
-        selected_session_label = st.selectbox("Attendance Session", list(session_map.keys()))
-        session_id = session_map[selected_session_label]
-
-        mode = st.radio("Attendance Mode", ["Entry", "Exit"], horizontal=True)
-        default_liveness = db.get_setting("liveness_enabled", "1") == "1"
-        require_liveness = st.checkbox("Require Experimental Liveness Check", value=default_liveness)
-        cam_index = int(db.get_setting("camera_index", str(config.CAMERA_INDEX)))
-        save_unknown_snap = db.get_setting("save_unknown_snapshots", "0") == "1"
-
-        b1, b2 = st.columns(2)
-        with b1:
-            if st.button("Start Camera", type="primary", use_container_width=True):
-                st.session_state["recog_running"] = True
-        with b2:
-            if st.button("Stop Camera", use_container_width=True):
-                st.session_state["recog_running"] = False
-
-        if has_permission(admin_user["role"], "train_model"):
-            if st.button("Train / Rebuild Recognizer", use_container_width=True):
-                with st.spinner("Extracting SFace embeddings, training LBPH fallback & evaluating..."):
-                    report = trainer.train_all(actor=admin_user)
-                add_notification(
-                    f"Model training complete ({report['students_trained']} students, {report['total_samples']} samples).",
-                    "success",
-                )
-                st.success(
-                    f"Trained {report['students_trained']} student(s), {report['total_samples']} samples "
-                    f"(SFace: {report['sface_embeddings']}, LBPH: {report['lbph_trained']})."
-                )
-                ev = report["evaluation"]
-                if ev["holdout_accuracy_pct"] is not None:
-                    st.caption(
-                        f"Holdout Accuracy: **{ev['holdout_accuracy_pct']}%** "
-                        f"({ev['evaluated_samples']} probes) | "
-                        f"Intra: {ev['mean_intra_similarity']} vs Inter: {ev['mean_inter_similarity']}"
-                    )
-                else:
-                    st.caption(ev["note"])
-
-    # Camera Stage Column
-    with cam_col:
-        status_pill_slot = st.empty()
-        border_slot = st.empty()
-        frame_slot = st.empty()
-        conf_bar_slot = st.empty()
-        liveness_slot = st.empty()
-        events_slot = st.empty()
-
-        idle_telemetry = {
-            "holo_state": "idle",
-            "student_name": "",
-            "student_id": None,
-            "department": "",
-            "score_text": f"BACKEND: {recognizer.active_backend.upper()}",
-            "confidence_pct": 0.0,
-            "liveness_msg": "Click Start Camera to activate real-time webcam scanning.",
-        }
-
-        if st.session_state["recog_running"]:
-            stream = CameraStream(camera_index=cam_index)
-            if not stream.open():
-                st.session_state["recog_running"] = False
-                add_notification("Camera disconnected or could not be opened.", "error")
-                with status_pill_slot.container():
-                    render_camera_status_pill("disconnected", f"Index {cam_index}")
-                _render_holo_in_slot(holo_slot, idle_telemetry)
-                st.error(
-                    f"Could not open webcam at index {cam_index}. "
-                    "Check camera permissions/connection or test with a photo below."
-                )
-            else:
-                liveness_verifier = LivenessVerifier() if require_liveness else None
-                last_unknown_ts: dict[str, float] = {"ts": 0.0}
-                last_holo_key = None
-                try:
-                    for _ in range(450):
-                        if not st.session_state.get("recog_running", False):
-                            break
-                        ok, frame = stream.read_frame(mirror=True)
-                        if not ok or frame is None:
-                            with status_pill_slot.container():
-                                render_camera_status_pill("reconnecting")
-                            liveness_slot.warning("Camera signal interrupted. Attempting reconnect...")
-                            if not stream.reconnect():
-                                add_notification("Camera disconnected during recognition.", "error")
-                                st.session_state["recog_running"] = False
-                                break
-                            continue
-
-                        annotated, events, telemetry = _process_recognition_frame(
-                            frame,
-                            detector,
-                            recognizer,
-                            liveness_verifier,
-                            attendance_mgr,
-                            mode,
-                            session_id,
-                            require_liveness,
-                            cam_index,
-                            save_unknown_snap,
-                            last_unknown_ts,
+            events.append(
+                {
+                    "level": "warning",
+                    "message": (
+                        f"Unknown face detected ({score_text}). "
+                        + (
+                            "No faces are enrolled yet — enroll & train first."
+                            if recognizer.enrolled_student_count == 0
+                            else "Attendance not marked."
                         )
-
-                        with status_pill_slot.container():
-                            render_camera_status_pill("scanning", f"{mode} Mode")
-
-                        border_slot.markdown(
-                            f'<div class="cam-hud-shell cam-state-{telemetry["holo_state"]}">'
-                            f'<strong style="color:{config.THEME["cyan"]};">BIOMETRIC CAMERA FEED</strong>'
-                            f' &nbsp;|&nbsp; <span style="color:{config.THEME["secondary"]};">'
-                            f'{telemetry["liveness_msg"]}</span></div>',
-                            unsafe_allow_html=True,
-                        )
-
-                        rgb = cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB)
-                        frame_slot.image(rgb, channels="RGB", use_container_width=True)
-
-                        conf_bar_slot.progress(
-                            telemetry["confidence_pct"],
-                            text=telemetry["score_text"] or "Scanning for biometric match...",
-                        )
-                        liveness_slot.caption(
-                            f"Liveness Telemetry — Blinks: {telemetry['blinks']} | "
-                            f"Head Yaw Δ: {telemetry['yaw_deg']}° | State: {telemetry['holo_state'].upper()}"
-                        )
-
-                        # Only refresh the 3D hologram iframe when recognition state changes (preserves high FPS!)
-                        holo_key = (
-                            telemetry["holo_state"],
-                            telemetry["student_id"],
-                            telemetry["liveness_msg"],
-                        )
-                        if holo_key != last_holo_key:
-                            last_holo_key = holo_key
-                            _render_holo_in_slot(holo_slot, telemetry)
-                            if telemetry["holo_state"] == "verified" and telemetry["student_id"] is not None:
-                                with subject_slot.container():
-                                    render_recognized_subject_card(
-                                        telemetry["student_name"],
-                                        telemetry["student_id"],
-                                        telemetry["department"],
-                                        telemetry["attendance_mode"],
-                                        telemetry["attendance_status"] or "Verified",
-                                        telemetry["score_text"],
-                                    )
-                            elif telemetry["holo_state"] in ("unknown", "liveness_failed"):
-                                subject_slot.warning(
-                                    "Unrecognized or unverified face — attendance will not be marked."
-                                )
-
-                        if events:
-                            events_slot.info(" | ".join(events[:3]))
-                        time.sleep(0.03)
-                finally:
-                    stream.release()
-                    if liveness_verifier is not None:
-                        liveness_verifier.close()
-        else:
-            with status_pill_slot.container():
-                render_camera_status_pill("idle", f"Camera Index {cam_index}")
-            border_slot.markdown(
-                '<div class="cam-hud-shell cam-state-idle">'
-                '<strong>CAMERA STANDBY</strong> — Click <em>Start Camera</em> to begin live AI recognition.'
-                '</div>',
-                unsafe_allow_html=True,
+                    ),
+                    "marked": False,
+                }
             )
-            _render_holo_in_slot(holo_slot, idle_telemetry)
 
-        with st.expander("Single-Frame Recognition Diagnostic (Photo Upload Fallback)", expanded=False):
-            st.caption("Use this diagnostic only when testing without a physical webcam attached.")
-            uploaded_test = st.file_uploader("Upload an image to verify YuNet/SFace matching", type=["jpg", "jpeg", "png"])
-            if uploaded_test is not None:
-                file_bytes = np.frombuffer(uploaded_test.read(), dtype=np.uint8)
-                test_bgr = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
-                if test_bgr is None:
-                    st.error("Invalid image file.")
-                else:
-                    annotated, events, telemetry = _process_recognition_frame(
-                        test_bgr,
-                        detector,
-                        recognizer,
-                        None,
-                        attendance_mgr,
-                        mode,
-                        session_id,
-                        False,
-                        cam_index,
-                        save_unknown_snap,
-                        {"ts": 0.0},
-                    )
-                    st.image(cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB), use_container_width=True)
-                    _render_holo_in_slot(holo_slot, telemetry)
-                    if telemetry["holo_state"] == "verified" and telemetry["student_id"] is not None:
-                        with subject_slot.container():
-                            render_recognized_subject_card(
-                                telemetry["student_name"],
-                                telemetry["student_id"],
-                                telemetry["department"],
-                                telemetry["attendance_mode"],
-                                telemetry["attendance_status"] or "Verified",
-                                telemetry["score_text"],
-                            )
-                    if events:
-                        st.write("\n".join(f"- {e}" for e in events))
-                    else:
-                        st.warning("No faces detected in uploaded image.")
+    return {
+        "frame_width": fw,
+        "frame_height": fh,
+        "holo_state": holo_state,
+        "detections": detections_out,
+        "primary_subject": primary_subject,
+        "confidence_pct": best_confidence_pct,
+        "score_text": best_score_text,
+        "enrolled_count": recognizer.enrolled_student_count,
+        "detector_backend": detector.active_backend,
+        "recognizer_backend": recognizer.active_backend,
+        "events": events,
+    }
 
 
-# =========================== 3. Student Management ============================
-def render_student_page(services: dict[str, Any], admin_user: dict[str, Any]) -> None:
-    db = services["db"]
-    student_mgr: StudentManager = services["students"]
-    trainer: ModelTrainer = services["trainer"]
+@app.post("/api/recognition/train")
+def api_train_models(admin: dict[str, Any] = Depends(require_perm("train_model"))) -> dict[str, Any]:
+    services = get_services()
+    return services["trainer"].train_all(actor=admin)
 
-    render_page_header(
-        "Student & Biometric Registry",
-        "Register students, inspect profiles, enforce informed consent, capture face datasets, and manage privacy.",
-        badge_text="BIOMETRIC REGISTRY",
+
+# =============================== Students API =================================
+@app.get("/api/departments")
+def api_list_departments(admin: dict[str, Any] = Depends(get_current_admin)) -> list[dict[str, Any]]:
+    return get_services()["students"].list_departments()
+
+
+@app.post("/api/departments")
+def api_create_department(
+    payload: DepartmentPayload,
+    admin: dict[str, Any] = Depends(require_perm("manage_settings")),
+) -> dict[str, str]:
+    ok, msg = get_services()["students"].create_department(admin, payload.code, payload.name)
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    return {"message": msg}
+
+
+@app.get("/api/students")
+def api_search_students(
+    q: str = "",
+    department_id: Optional[int] = None,
+    only_active: bool = True,
+    admin: dict[str, Any] = Depends(get_current_admin),
+) -> list[dict[str, Any]]:
+    return get_services()["students"].search_students(
+        query=q, department_id=department_id, only_active=only_active
     )
 
-    all_active = student_mgr.search_students(only_active=True)
-    enrolled_cnt = sum(1 for s in all_active if s["face_enrolled"])
-    consent_cnt = sum(1 for s in all_active if s["biometric_consent"])
-    s1, s2, s3, s4 = st.columns(4)
-    with s1:
-        render_kpi_card("Active Students", str(len(all_active)), "Registered profiles", config.THEME["accent"])
-    with s2:
-        render_kpi_card("Face Enrolled", str(enrolled_cnt), "Ready for recognition", config.THEME["success"])
-    with s3:
-        render_kpi_card("Consent Recorded", str(consent_cnt), "Privacy verified", config.THEME["cyan"])
-    with s4:
-        render_kpi_card(
-            "Pending Biometrics",
-            str(max(0, len(all_active) - enrolled_cnt)),
-            "Needs sample capture",
-            config.THEME["warn"],
-        )
 
-    depts = student_mgr.list_departments()
-    dept_options = {f"{d['name']} ({d['code']})": d["dept_id"] for d in depts}
+@app.get("/api/students/{student_id}")
+def api_get_student(
+    student_id: int,
+    admin: dict[str, Any] = Depends(get_current_admin),
+) -> dict[str, Any]:
+    sm: StudentManager = get_services()["students"]
+    stu = sm.get_student(student_id)
+    if stu is None:
+        raise HTTPException(status_code=404, detail="Student not found.")
+    photo_data_url = ""
+    photo_path = stu.get("profile_photo_path") or ""
+    if photo_path and Path(photo_path).exists():
+        b64 = base64.b64encode(Path(photo_path).read_bytes()).decode("ascii")
+        photo_data_url = f"data:image/jpeg;base64,{b64}"
+    history = sm.get_student_attendance_history(student_id, limit=40)
+    return {"student": stu, "profile_photo_data_url": photo_data_url, "history": history}
 
-    tab_dir, tab_reg, tab_enroll, tab_edit = st.tabs(
-        ["Directory & Profiles", "Register Student", "Biometric Enrollment", "Edit / Delete & Privacy"]
+
+@app.post("/api/students")
+async def api_register_student(
+    student_id: str = Form(...),
+    full_name: str = Form(...),
+    department_id: Optional[int] = Form(None),
+    academic_year: str = Form(""),
+    section: str = Form(""),
+    email: str = Form(""),
+    contact_number: str = Form(""),
+    enrollment_date: Optional[str] = Form(None),
+    biometric_consent: bool = Form(False),
+    profile_photo: Optional[UploadFile] = File(None),
+    admin: dict[str, Any] = Depends(require_perm("register_student")),
+) -> dict[str, Any]:
+    services = get_services()
+    sm: StudentManager = services["students"]
+
+    photo_bytes = await profile_photo.read() if profile_photo is not None else None
+    photo_ext = Path(profile_photo.filename).suffix if (profile_photo and profile_photo.filename) else ".jpg"
+
+    ok, msg = sm.register_student(
+        actor=admin,
+        student_id=student_id,
+        full_name=full_name,
+        department_id=department_id,
+        academic_year=academic_year,
+        section=section,
+        email=email,
+        contact_number=contact_number,
+        enrollment_date=enrollment_date or datetime.now().strftime("%Y-%m-%d"),
+        biometric_consent=biometric_consent,
+        profile_photo_bytes=photo_bytes,
+        profile_photo_ext=photo_ext,
     )
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
 
-    with tab_dir:
-        f1, f2, f3 = st.columns([2, 1.2, 0.8])
-        with f1:
-            search_q = st.text_input("Search by Student ID or Name", placeholder="e.g. 101 or Aarav")
-        with f2:
-            dept_filter_label = st.selectbox("Filter Department", ["All"] + list(dept_options.keys()))
-            dept_filter_id = dept_options.get(dept_filter_label)
-        with f3:
-            only_active = st.checkbox("Active only", value=True)
+    # Auto-enroll profile photo & update embeddings immediately if consent granted
+    train_summary = None
+    if biometric_consent and photo_bytes:
+        train_summary = services["trainer"].train_all(actor=admin)
 
-        students = student_mgr.search_students(
-            query=search_q,
-            department_id=dept_filter_id,
-            only_active=only_active,
-        )
-        if not students:
-            st.info("No students match your search criteria.")
-        else:
-            df_stu = pd.DataFrame(students)[
-                [
-                    "student_id",
-                    "full_name",
-                    "department_name",
-                    "academic_year",
-                    "section",
-                    "email",
-                    "contact_number",
-                    "enrollment_date",
-                    "biometric_consent",
-                    "face_enrolled",
-                    "sample_count",
-                    "embedding_count",
-                ]
-            ]
-            df_stu.columns = [
-                "ID",
-                "Full Name",
-                "Department",
-                "Year",
-                "Section",
-                "Email",
-                "Contact",
-                "Enrolled On",
-                "Consent",
-                "Face Ready",
-                "Samples",
-                "Embeddings",
-            ]
-            st.dataframe(df_stu, use_container_width=True, hide_index=True)
-
-            st.subheader("Student Profile Inspector")
-            id_map = {f"{s['student_id']} — {s['full_name']}": s["student_id"] for s in students}
-            sel_label = st.selectbox("Select Student to Inspect", list(id_map.keys()))
-            sel_stu = student_mgr.get_student(id_map[sel_label])
-            if sel_stu is not None:
-                p_col, info_col = st.columns([1, 2.5])
-                with p_col:
-                    photo_path = sel_stu.get("profile_photo_path") or ""
-                    if photo_path and Path(photo_path).exists():
-                        st.image(photo_path, width=170, caption=sel_stu["full_name"])
-                    else:
-                        st.info("No profile photo saved.")
-                with info_col:
-                    st.markdown(
-                        f"""
-                        <div class="glass-panel">
-                            <h4 style="margin:0;">{sel_stu['full_name']} <span style="color:{config.THEME['cyan']};">#{sel_stu['student_id']}</span></h4>
-                            <p style="color:{config.THEME['secondary']}; margin:6px 0;">
-                                <strong>Department:</strong> {sel_stu.get('department_name') or 'General'} &nbsp;|&nbsp;
-                                <strong>Year / Section:</strong> {sel_stu['academic_year'] or '-'} / {sel_stu['section'] or '-'}<br/>
-                                <strong>Email:</strong> {sel_stu['email'] or '-'} &nbsp;|&nbsp;
-                                <strong>Contact:</strong> {sel_stu['contact_number'] or '-'}<br/>
-                                <strong>Biometric Consent:</strong> {'Granted' if sel_stu['biometric_consent'] else 'Not Granted'} &nbsp;|&nbsp;
-                                <strong>Face Enrolled:</strong> {'Yes' if sel_stu['face_enrolled'] else 'No'} ({sel_stu['sample_count']} samples)
-                            </p>
-                        </div>
-                        """,
-                        unsafe_allow_html=True,
-                    )
-
-                hist = student_mgr.get_student_attendance_history(sel_stu["student_id"], limit=30)
-                if hist:
-                    st.dataframe(pd.DataFrame(hist), use_container_width=True, hide_index=True)
-                else:
-                    st.caption("No attendance records yet for this student.")
-
-    with tab_reg:
-        if not has_permission(admin_user["role"], "register_student"):
-            st.warning("Permission denied: only administrators can register students.")
-        else:
-            with st.form("register_student_form"):
-                c1, c2 = st.columns(2)
-                with c1:
-                    new_sid = st.text_input("Student ID (numeric)*")
-                    new_name = st.text_input("Full Name*")
-                    new_dept = st.selectbox("Department", list(dept_options.keys()))
-                    new_year = st.text_input("Academic Year", placeholder="e.g. Final Year / 4th Year")
-                with c2:
-                    new_section = st.text_input("Section", placeholder="e.g. A")
-                    new_email = st.text_input("Email Address", placeholder="student@college.edu")
-                    new_phone = st.text_input("Contact Number", placeholder="+91 9876543210")
-                    new_enroll_dt = st.date_input("Enrollment Date", value=datetime.now().date())
-
-                profile_upload = st.file_uploader("Profile Photo (optional)", type=["jpg", "jpeg", "png"])
-                consent_ok = st.checkbox(
-                    "I confirm the student provided informed biometric consent for local facial attendance enrollment."
-                )
-                submit_reg = st.form_submit_button("Register Student", type="primary")
-
-                if submit_reg:
-                    photo_bytes = profile_upload.read() if profile_upload is not None else None
-                    photo_ext = Path(profile_upload.name).suffix if profile_upload is not None else ".jpg"
-                    ok, msg = student_mgr.register_student(
-                        actor=admin_user,
-                        student_id=new_sid,
-                        full_name=new_name,
-                        department_id=dept_options.get(new_dept),
-                        academic_year=new_year,
-                        section=new_section,
-                        email=new_email,
-                        contact_number=new_phone,
-                        enrollment_date=new_enroll_dt.isoformat(),
-                        biometric_consent=consent_ok,
-                        profile_photo_bytes=photo_bytes,
-                        profile_photo_ext=photo_ext,
-                    )
-                    if ok:
-                        add_notification(msg, "success")
-                        st.success(msg)
-                    else:
-                        st.error(msg)
-
-    with tab_enroll:
-        if not has_permission(admin_user["role"], "register_student"):
-            st.warning("Permission denied: only administrators can enroll biometric face samples.")
-        else:
-            all_students = student_mgr.search_students(only_active=True)
-            if not all_students:
-                st.info("Register a student first before capturing face samples.")
-            else:
-                stu_map = {f"{s['student_id']} — {s['full_name']}": s for s in all_students}
-                chosen_label = st.selectbox("Select Student for Face Capture", list(stu_map.keys()))
-                chosen_stu = stu_map[chosen_label]
-
-                if not chosen_stu["biometric_consent"]:
-                    st.error(
-                        "Biometric consent is NOT recorded for this student. "
-                        "Update consent in 'Edit / Delete & Privacy' before capturing face data."
-                    )
-                else:
-                    target_samples = int(db.get_setting("samples_needed", str(config.SAMPLES_NEEDED)))
-                    cam_index = int(db.get_setting("camera_index", str(config.CAMERA_INDEX)))
-                    replace_old = st.checkbox("Replace existing face samples for this student", value=True)
-
-                    c_live, c_upload = st.columns([1.3, 1])
-                    with c_live:
-                        st.subheader("Live Webcam Sample Capture")
-                        if st.button("Start Face Capture", type="primary"):
-                            stream = CameraStream(camera_index=cam_index)
-                            if not stream.open():
-                                add_notification("Could not open camera for face capture.", "error")
-                                st.error(f"Camera {cam_index} unavailable. You can upload photos on the right.")
-                            else:
-                                detector = FaceDetector(prefer_yunet=True)
-                                cap_session = FaceCaptureSession(
-                                    db=db,
-                                    student_id=chosen_stu["student_id"],
-                                    target_samples=target_samples,
-                                    replace_existing=replace_old,
-                                )
-                                preview = st.empty()
-                                prog = st.progress(0.0)
-                                status_txt = st.empty()
-                                try:
-                                    for _ in range(400):
-                                        ok, frame = stream.read_frame(mirror=True)
-                                        if not ok or frame is None:
-                                            continue
-                                        saved, msg, _, face = cap_session.process_frame(frame, detector)
-                                        disp = frame.copy()
-                                        if face is not None:
-                                            x, y, w, h = face.bbox
-                                            box_col = (129, 185, 16) if saved else (238, 211, 34)
-                                            cv2.rectangle(disp, (x, y), (x + w, y + h), box_col, 2)
-                                        preview.image(cv2.cvtColor(disp, cv2.COLOR_BGR2RGB), use_container_width=True)
-                                        prog.progress(min(1.0, cap_session.captured_count / max(1, target_samples)))
-                                        status_txt.info(
-                                            f"{msg} | Rejected blurry/dark: {cap_session.rejected_count}"
-                                        )
-                                        if cap_session.captured_count >= target_samples:
-                                            break
-                                        time.sleep(0.03)
-                                finally:
-                                    stream.release()
-
-                                if cap_session.captured_count > 0:
-                                    with st.spinner("Updating face embeddings and recognizer..."):
-                                        trainer.train_all(actor=admin_user)
-                                    add_notification(
-                                        f"Face enrollment completed for {chosen_stu['full_name']}.",
-                                        "success",
-                                    )
-                                    st.success(f"Captured {cap_session.captured_count} samples and retrained recognizer.")
-
-                    with c_upload:
-                        st.subheader("Upload Face Photos")
-                        uploads = st.file_uploader(
-                            "Upload clear frontal/angled face photos",
-                            type=["jpg", "jpeg", "png"],
-                            accept_multiple_files=True,
-                        )
-                        if st.button("Process & Enroll Uploaded Photos") and uploads:
-                            detector = FaceDetector(prefer_yunet=True)
-                            cap_session = FaceCaptureSession(
-                                db=db,
-                                student_id=chosen_stu["student_id"],
-                                target_samples=max(target_samples, len(uploads)),
-                                replace_existing=replace_old,
-                            )
-                            imgs = []
-                            for uf in uploads:
-                                arr = np.frombuffer(uf.read(), dtype=np.uint8)
-                                img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-                                if img is not None:
-                                    imgs.append(img)
-                            saved, rejected, msgs = cap_session.save_uploaded_images(imgs, detector)
-                            if saved > 0:
-                                trainer.train_all(actor=admin_user)
-                                add_notification(
-                                    f"Enrolled {saved} photo(s) for {chosen_stu['full_name']}.",
-                                    "success",
-                                )
-                                st.success(f"Saved {saved} sample(s), rejected {rejected}.")
-                            else:
-                                st.error(f"All {rejected} photo(s) failed quality/detection checks.")
-                            for m in msgs:
-                                st.caption(f"- {m}")
-
-    with tab_edit:
-        all_students = student_mgr.search_students(only_active=False)
-        if not all_students:
-            st.info("No students registered.")
-        else:
-            stu_map = {f"{s['student_id']} — {s['full_name']}": s for s in all_students}
-            sel_edit_label = st.selectbox("Select Student to Manage", list(stu_map.keys()))
-            target = stu_map[sel_edit_label]
-
-            if has_permission(admin_user["role"], "edit_student"):
-                with st.form("edit_student_form"):
-                    c1, c2 = st.columns(2)
-                    with c1:
-                        e_name = st.text_input("Full Name", value=target["full_name"])
-                        dept_keys = list(dept_options.keys())
-                        cur_dept_idx = 0
-                        for idx, k in enumerate(dept_keys):
-                            if dept_options[k] == target["department_id"]:
-                                cur_dept_idx = idx
-                                break
-                        e_dept = st.selectbox("Department", dept_keys, index=cur_dept_idx)
-                        e_year = st.text_input("Academic Year", value=target["academic_year"])
-                    with c2:
-                        e_sec = st.text_input("Section", value=target["section"])
-                        e_email = st.text_input("Email", value=target["email"])
-                        e_phone = st.text_input("Contact Number", value=target["contact_number"])
-
-                    e_consent = st.checkbox("Biometric Consent Granted", value=bool(target["biometric_consent"]))
-                    e_active = st.checkbox("Student Active", value=bool(target["is_active"]))
-                    if st.form_submit_button("Save Changes", type="primary"):
-                        ok, msg = student_mgr.update_student(
-                            actor=admin_user,
-                            student_id=target["student_id"],
-                            full_name=e_name,
-                            department_id=dept_options.get(e_dept),
-                            academic_year=e_year,
-                            section=e_sec,
-                            email=e_email,
-                            contact_number=e_phone,
-                            biometric_consent=e_consent,
-                            is_active=e_active,
-                        )
-                        if ok:
-                            add_notification(msg, "success")
-                            st.success(msg)
-                            st.rerun()
-                        else:
-                            st.error(msg)
-
-            st.divider()
-            col_bio, col_del = st.columns(2)
-            with col_bio:
-                st.subheader("Biometric Privacy Removal")
-                confirm_bio = st.checkbox(
-                    f"Confirm deletion of face samples & embeddings only for {target['full_name']}"
-                )
-                if st.button("Delete Biometric Data Only", disabled=not confirm_bio):
-                    ok, msg = student_mgr.delete_biometrics(admin_user, target["student_id"])
-                    if ok:
-                        trainer.train_all(actor=admin_user)
-                        add_notification(msg, "warning")
-                        st.success(msg)
-                        st.rerun()
-                    else:
-                        st.error(msg)
-
-            with col_del:
-                st.subheader("Permanent Student Deletion")
-                confirm_del = st.checkbox(
-                    f"Confirm permanent deletion of {target['full_name']} (ID {target['student_id']}) & attendance history"
-                )
-                if st.button("Delete Student Permanently", type="primary", disabled=not confirm_del):
-                    ok, msg = student_mgr.delete_student(admin_user, target["student_id"])
-                    if ok:
-                        trainer.train_all(actor=admin_user)
-                        add_notification(msg, "warning")
-                        st.success(msg)
-                        st.rerun()
-                    else:
-                        st.error(msg)
+    return {"message": msg, "train_summary": train_summary}
 
 
-# ========================== 4. Attendance Management ==========================
-def render_attendance_page(services: dict[str, Any], admin_user: dict[str, Any]) -> None:
-    attendance_mgr: AttendanceManager = services["attendance"]
-    rules: AttendanceRules = services["rules"]
-    student_mgr: StudentManager = services["students"]
-    analytics: AttendanceAnalytics = services["analytics"]
+@app.put("/api/students/{student_id}")
+async def api_update_student(
+    student_id: int,
+    full_name: str = Form(...),
+    department_id: Optional[int] = Form(None),
+    academic_year: str = Form(""),
+    section: str = Form(""),
+    email: str = Form(""),
+    contact_number: str = Form(""),
+    biometric_consent: bool = Form(False),
+    is_active: bool = Form(True),
+    profile_photo: Optional[UploadFile] = File(None),
+    admin: dict[str, Any] = Depends(require_perm("edit_student")),
+) -> dict[str, Any]:
+    services = get_services()
+    sm: StudentManager = services["students"]
+    photo_bytes = await profile_photo.read() if profile_photo is not None else None
+    photo_ext = Path(profile_photo.filename).suffix if (profile_photo and profile_photo.filename) else ".jpg"
 
-    render_page_header(
-        "Smart Attendance Operations",
-        "Monitor Entry/Exit logs, manage sessions, apply audited overrides, and finalize absent records.",
-        badge_text="ATTENDANCE ENGINE",
+    ok, msg = sm.update_student(
+        actor=admin,
+        student_id=student_id,
+        full_name=full_name,
+        department_id=department_id,
+        academic_year=academic_year,
+        section=section,
+        email=email,
+        contact_number=contact_number,
+        biometric_consent=biometric_consent,
+        is_active=is_active,
+        profile_photo_bytes=photo_bytes,
+        profile_photo_ext=photo_ext,
     )
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
 
-    kpis = analytics.get_dashboard_kpis()
-    active_sess = rules.get_session()
-    k1, k2, k3, k4 = st.columns(4)
-    with k1:
-        render_kpi_card("Active Session", active_sess["name"] if active_sess else "None", f"Ends {active_sess['end_time']}" if active_sess else "", config.THEME["cyan"])
-    with k2:
-        render_kpi_card("Today's Entries", str(kpis["total_entries"]), f"{kpis['late_today']} late", config.THEME["success"])
-    with k3:
-        render_kpi_card("Today's Exits", str(kpis["total_exits"]), "Entry-before-Exit enforced", config.THEME["accent"])
-    with k4:
-        render_kpi_card("Leave / Absent", f"{kpis['leave_today']} / {kpis['absent_today']}", "Today's exceptions", config.THEME["warn"])
+    if biometric_consent:
+        services["trainer"].train_all(actor=admin)
+    return {"message": msg}
 
-    tab_logs, tab_manual, tab_finalize, tab_unknown = st.tabs(
-        ["Attendance History", "Manual Correction / Leave", "Session Finalization", "Unknown Face Alerts"]
+
+@app.post("/api/students/{student_id}/enroll")
+def api_enroll_student_faces(
+    student_id: int,
+    payload: EnrollBase64Payload,
+    admin: dict[str, Any] = Depends(require_perm("register_student")),
+) -> dict[str, Any]:
+    services = get_services()
+    sm: StudentManager = services["students"]
+    stu = sm.get_student(student_id)
+    if stu is None:
+        raise HTTPException(status_code=404, detail="Student not found.")
+    if not stu["biometric_consent"]:
+        raise HTTPException(status_code=400, detail="Biometric consent must be granted before face enrollment.")
+
+    ensure_models_available(("yunet", "sface"))
+    detector = FaceDetector(prefer_yunet=True)
+    imgs = []
+    for item in payload.images_base64:
+        decoded = _decode_base64_image(item)
+        if decoded is not None:
+            imgs.append(decoded)
+
+    if not imgs:
+        raise HTTPException(status_code=400, detail="No valid face images provided.")
+
+    cap = FaceCaptureSession(
+        db=services["db"],
+        student_id=student_id,
+        target_samples=max(len(imgs), config.SAMPLES_NEEDED),
+        replace_existing=payload.replace_existing,
     )
-
-    depts = student_mgr.list_departments()
-    dept_map = {"All": None}
-    for d in depts:
-        dept_map[d["name"]] = d["dept_id"]
-
-    with tab_logs:
-        f1, f2, f3, f4, f5 = st.columns(5)
-        with f1:
-            start_dt = st.date_input("From Date", value=datetime.now().date() - timedelta(days=7))
-        with f2:
-            end_dt = st.date_input("To Date", value=datetime.now().date())
-        with f3:
-            dept_lbl = st.selectbox("Department", list(dept_map.keys()), key="att_dept_filter")
-        with f4:
-            mode_lbl = st.selectbox("Mode", ["All", "Entry", "Exit", "Manual", "Leave"])
-        with f5:
-            status_lbl = st.selectbox("Status", ["All", "Present", "Late", "Absent", "Leave"])
-
-        records = attendance_mgr.get_attendance_records(
-            start_date=start_dt.isoformat(),
-            end_date=end_dt.isoformat(),
-            department_id=dept_map[dept_lbl],
-            mode=mode_lbl,
-            status=status_lbl,
-            limit=500,
-        )
-        if not records:
-            st.info("No attendance records found for the selected filters.")
-        else:
-            st.dataframe(pd.DataFrame(records), use_container_width=True, hide_index=True)
-
-    with tab_manual:
-        if not has_permission(admin_user["role"], "manual_override"):
-            st.warning("Permission denied: manual overrides require Admin privileges.")
-        else:
-            students = student_mgr.search_students(only_active=True)
-            sessions = rules.list_sessions(only_active=True)
-            if not students:
-                st.info("No active students registered.")
-            else:
-                stu_opts = {f"{s['student_id']} — {s['full_name']}": s["student_id"] for s in students}
-                sess_opts = {s["name"]: s["session_id"] for s in sessions}
-                with st.form("manual_override_form"):
-                    c1, c2, c3 = st.columns(3)
-                    with c1:
-                        sel_stu = st.selectbox("Student", list(stu_opts.keys()))
-                        ov_date = st.date_input("Date", value=datetime.now().date())
-                    with c2:
-                        sel_sess = st.selectbox("Session", list(sess_opts.keys())) if sess_opts else None
-                        ov_status = st.selectbox("Status", ["Present", "Late", "Leave", "Absent"])
-                    with c3:
-                        ov_mode = st.selectbox("Mode", ["Manual", "Entry", "Exit", "Leave"])
-                        ov_time = st.text_input("Time (HH:MM:SS)", value=datetime.now().strftime("%H:%M:%S"))
-                    ov_reason = st.text_input("Audit Reason*", placeholder="e.g., Medical leave / Camera maintenance")
-                    if st.form_submit_button("Apply Correction", type="primary"):
-                        ok, msg = attendance_mgr.manual_attendance_override(
-                            actor=admin_user,
-                            student_id=stu_opts[sel_stu],
-                            date_str=ov_date.isoformat(),
-                            status=ov_status,
-                            mode=ov_mode,
-                            session_id=sess_opts[sel_sess] if sel_sess else None,
-                            time_str=ov_time,
-                            reason=ov_reason,
-                        )
-                        if ok:
-                            add_notification(msg, "success")
-                            st.success(msg)
-                        else:
-                            st.error(msg)
-
-    with tab_finalize:
-        if not has_permission(admin_user["role"], "manage_attendance"):
-            st.warning("Permission denied.")
-        else:
-            sessions = rules.list_sessions(only_active=True)
-            if not sessions:
-                st.info("No active sessions configured.")
-            else:
-                sess_opts = {f"{s['name']} (ends {s['end_time']})": s["session_id"] for s in sessions}
-                c1, c2 = st.columns(2)
-                with c1:
-                    fin_date = st.date_input("Session Date", value=datetime.now().date(), key="fin_date")
-                with c2:
-                    fin_sess = st.selectbox("Session", list(sess_opts.keys()), key="fin_sess")
-
-                st.caption("Students without Entry or Leave are marked Absent ONLY after the session end time has passed.")
-                if st.button("Finalize Absent Students", type="primary"):
-                    ok, msg, _ = attendance_mgr.finalize_absent_students(
-                        actor=admin_user,
-                        target_date=fin_date.isoformat(),
-                        session_id=sess_opts[fin_sess],
-                    )
-                    if ok:
-                        add_notification(msg, "info")
-                        st.success(msg)
-                    else:
-                        st.warning(msg)
-
-    with tab_unknown:
-        unknowns = attendance_mgr.get_unknown_face_logs(limit=100)
-        if not unknowns:
-            st.info("No unknown face detections logged.")
-        else:
-            st.dataframe(pd.DataFrame(unknowns), use_container_width=True, hide_index=True)
-
-
-# =========================== 5. Reports & Analytics ===========================
-def _build_report_preview_chart(df: pd.DataFrame, report_type: str) -> Optional[go.Figure]:
-    """Generate a high-contrast Plotly summary chart for the active report."""
-    if df.empty:
-        return None
-    t = config.THEME
-    fig = go.Figure()
-    if "Status" in df.columns:
-        counts = df["Status"].value_counts()
-        colors = [
-            {"Present": t["success"], "Late": t["warn"], "Absent": t["danger"], "Leave": t["purple"]}.get(k, t["cyan"])
-            for k in counts.index
-        ]
-        fig.add_trace(go.Bar(x=list(counts.index), y=list(counts.values), marker_color=colors))
-        fig.update_layout(xaxis_title="Status", yaxis_title="Records")
-    elif "Attendance %" in df.columns and "Department" in df.columns:
-        x_col = "Student Name" if "Student Name" in df.columns else "Department"
-        fig.add_trace(go.Bar(x=df[x_col], y=df["Attendance %"], marker_color=t["cyan"]))
-        fig.update_yaxes(range=[0, 108], title_text="Attendance %")
+    saved, rejected, msgs = cap.save_uploaded_images(imgs, detector)
+    train_summary = None
+    if saved > 0:
+        train_summary = services["trainer"].train_all(actor=admin)
     else:
-        return None
+        raise HTTPException(status_code=400, detail="All frames failed face detection or quality checks: " + "; ".join(msgs[:3]))
 
-    fig.update_layout(
-        title=dict(text=f"{report_type} — Visual Summary", font=dict(color=t["text"], size=15)),
-        paper_bgcolor=t["panel"],
-        plot_bgcolor=t["card_solid"],
-        font=dict(color=t["text"]),
-        margin=dict(l=30, r=20, t=50, b=35),
-        xaxis=dict(gridcolor=t["border"], tickfont=dict(color=t["secondary"])),
-        yaxis=dict(gridcolor=t["border"], tickfont=dict(color=t["secondary"])),
+    return {
+        "saved": saved,
+        "rejected": rejected,
+        "messages": msgs,
+        "train_summary": train_summary,
+    }
+
+
+@app.delete("/api/students/{student_id}/biometrics")
+def api_delete_biometrics(
+    student_id: int,
+    admin: dict[str, Any] = Depends(require_perm("delete_biometrics")),
+) -> dict[str, Any]:
+    services = get_services()
+    ok, msg = services["students"].delete_biometrics(admin, student_id)
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    services["trainer"].train_all(actor=admin)
+    return {"message": msg}
+
+
+@app.delete("/api/students/{student_id}")
+def api_delete_student(
+    student_id: int,
+    admin: dict[str, Any] = Depends(require_perm("delete_student")),
+) -> dict[str, Any]:
+    services = get_services()
+    ok, msg = services["students"].delete_student(admin, student_id)
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    services["trainer"].train_all(actor=admin)
+    return {"message": msg}
+
+
+# =============================== Attendance API ===============================
+@app.get("/api/attendance")
+def api_get_attendance(
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    department_id: Optional[int] = None,
+    mode: Optional[str] = None,
+    status: Optional[str] = None,
+    admin: dict[str, Any] = Depends(get_current_admin),
+) -> list[dict[str, Any]]:
+    return get_services()["attendance"].get_attendance_records(
+        start_date=start_date,
+        end_date=end_date,
+        department_id=department_id,
+        mode=mode,
+        status=status,
+        limit=500,
     )
-    return fig
 
 
-def render_reports_page(services: dict[str, Any], admin_user: dict[str, Any]) -> None:
-    report_gen: ReportGenerator = services["reports"]
-    student_mgr: StudentManager = services["students"]
-
-    render_page_header(
-        "Reports & Biometric-Free Analytics",
-        "Generate all 9 institutional attendance reports and export to CSV, styled Excel (.xlsx), or PDF.",
-        badge_text="REPORTING SUITE",
+@app.post("/api/attendance/override")
+def api_manual_override(
+    payload: OverridePayload,
+    admin: dict[str, Any] = Depends(require_perm("manual_override")),
+) -> dict[str, str]:
+    ok, msg = get_services()["attendance"].manual_attendance_override(
+        actor=admin,
+        student_id=payload.student_id,
+        date_str=payload.date_str,
+        status=payload.status,
+        mode=payload.mode,
+        session_id=payload.session_id,
+        time_str=payload.time_str,
+        reason=payload.reason,
     )
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    return {"message": msg}
 
-    depts = student_mgr.list_departments()
-    students = student_mgr.search_students(only_active=False)
 
-    c1, c2, c3 = st.columns(3)
-    with c1:
-        report_type = st.selectbox("Report Type", REPORT_TYPES)
-    with c2:
-        start_dt = st.date_input("Start Date", value=datetime.now().date() - timedelta(days=30), key="rep_start")
-    with c3:
-        end_dt = st.date_input("End Date", value=datetime.now().date(), key="rep_end")
+@app.post("/api/attendance/finalize")
+def api_finalize_absent(
+    payload: FinalizePayload,
+    admin: dict[str, Any] = Depends(require_perm("manage_attendance")),
+) -> dict[str, Any]:
+    ok, msg, count = get_services()["attendance"].finalize_absent_students(
+        actor=admin,
+        target_date=payload.target_date,
+        session_id=payload.session_id,
+    )
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    return {"message": msg, "absent_marked": count}
 
-    c4, c5 = st.columns(2)
-    with c4:
-        dept_opts = {"All Departments": None}
-        for d in depts:
-            dept_opts[d["name"]] = d["dept_id"]
-        sel_dept = st.selectbox("Department Filter", list(dept_opts.keys()))
-    with c5:
-        stu_opts = {"All Students": None}
-        for s in students:
-            stu_opts[f"{s['student_id']} — {s['full_name']}"] = s["student_id"]
-        sel_stu = st.selectbox("Student Filter", list(stu_opts.keys()))
 
-    df, summary = report_gen.generate(
+@app.get("/api/attendance/unknown")
+def api_unknown_logs(admin: dict[str, Any] = Depends(get_current_admin)) -> list[dict[str, Any]]:
+    return get_services()["attendance"].get_unknown_face_logs(limit=100)
+
+
+@app.get("/api/sessions")
+def api_list_sessions(admin: dict[str, Any] = Depends(get_current_admin)) -> list[dict[str, Any]]:
+    return get_services()["rules"].list_sessions(only_active=False)
+
+
+@app.post("/api/sessions")
+def api_save_session(
+    payload: SessionPayload,
+    admin: dict[str, Any] = Depends(require_perm("manage_settings")),
+) -> dict[str, str]:
+    ok, msg = get_services()["rules"].save_session(
+        actor=admin,
+        name=payload.name,
+        start_time=payload.start_time,
+        late_cutoff_time=payload.late_cutoff_time,
+        end_time=payload.end_time,
+        require_entry_before_exit=payload.require_entry_before_exit,
+        session_id=payload.session_id,
+        is_active=payload.is_active,
+    )
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    return {"message": msg}
+
+
+# ================================ Reports API =================================
+@app.get("/api/reports/types")
+def api_report_types(admin: dict[str, Any] = Depends(get_current_admin)) -> list[str]:
+    return REPORT_TYPES
+
+
+@app.get("/api/reports/preview")
+def api_report_preview(
+    report_type: str = Query(...),
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    student_id: Optional[int] = None,
+    department_id: Optional[int] = None,
+    admin: dict[str, Any] = Depends(require_perm("export_reports")),
+) -> dict[str, Any]:
+    df, summary = get_services()["reports"].generate(
         report_type=report_type,
-        start_date=start_dt.isoformat(),
-        end_date=end_dt.isoformat(),
-        student_id=stu_opts[sel_stu],
-        department_id=dept_opts[sel_dept],
+        start_date=start_date,
+        end_date=end_date,
+        student_id=student_id,
+        department_id=department_id,
     )
+    return {
+        "columns": df.columns,
+        "rows": df.to_records(),
+        "summary": summary,
+    }
 
-    s1, s2, s3 = st.columns(3)
-    s1.metric("Institution", summary["institution_name"])
-    s2.metric("Matching Rows", summary["total_rows"])
-    pct_display = f"{summary['attendance_percentage']}%" if summary["attendance_percentage"] is not None else "N/A"
-    s3.metric("Attendance %", pct_display)
 
-    if df.empty:
-        st.info("No records match the selected filters.")
-    else:
-        chart = _build_report_preview_chart(df, report_type)
-        if chart is not None:
-            st.plotly_chart(chart, use_container_width=True)
-        st.dataframe(df, use_container_width=True, hide_index=True)
-
-    st.subheader("Export Report")
+@app.get("/api/reports/export")
+def api_report_export(
+    report_type: str = Query(...),
+    format: str = Query("csv", pattern="^(csv|xlsx|pdf)$"),
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    student_id: Optional[int] = None,
+    department_id: Optional[int] = None,
+    admin: dict[str, Any] = Depends(require_perm("export_reports")),
+):
+    services = get_services()
+    df, summary = services["reports"].generate(
+        report_type=report_type,
+        start_date=start_date,
+        end_date=end_date,
+        student_id=student_id,
+        department_id=department_id,
+    )
     slug = report_type.lower().replace(" ", "_").replace("-", "_")
     ts_tag = datetime.now().strftime("%Y%m%d_%H%M%S")
+    config.EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
 
-    e1, e2, e3 = st.columns(3)
-    with e1:
-        csv_bytes = df.to_csv(index=False, encoding="utf-8-sig").encode("utf-8-sig")
-        if st.download_button(
-            "Download CSV",
-            data=csv_bytes,
-            file_name=f"{slug}_{ts_tag}.csv",
-            mime="text/csv",
-            use_container_width=True,
-        ):
-            report_gen.export_csv(df, config.EXPORTS_DIR / f"{slug}_{ts_tag}.csv")
-            add_notification("CSV report exported successfully.", "success")
-
-    with e2:
-        xlsx_path = config.EXPORTS_DIR / f"{slug}_{ts_tag}.xlsx"
-        if st.button("Prepare Excel (.xlsx)", use_container_width=True):
-            export_dataframe_to_excel(df, summary, xlsx_path)
-            st.session_state["ready_xlsx"] = str(xlsx_path)
-            add_notification("Excel report exported successfully.", "success")
-        if st.session_state.get("ready_xlsx") and Path(st.session_state["ready_xlsx"]).exists():
-            p_xlsx = Path(st.session_state["ready_xlsx"])
-            st.download_button(
-                "Download Excel (.xlsx)",
-                data=p_xlsx.read_bytes(),
-                file_name=p_xlsx.name,
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                use_container_width=True,
-            )
-
-    with e3:
-        pdf_path = config.EXPORTS_DIR / f"{slug}_{ts_tag}.pdf"
-        if st.button("Prepare PDF Report", use_container_width=True):
-            export_dataframe_to_pdf(df, summary, pdf_path)
-            st.session_state["ready_pdf"] = str(pdf_path)
-            add_notification("PDF report exported successfully.", "success")
-        if st.session_state.get("ready_pdf") and Path(st.session_state["ready_pdf"]).exists():
-            p_pdf = Path(st.session_state["ready_pdf"])
-            st.download_button(
-                "Download PDF",
-                data=p_pdf.read_bytes(),
-                file_name=p_pdf.name,
-                mime="application/pdf",
-                use_container_width=True,
-            )
-
-
-# ============================= 6. Admin Settings ==============================
-def render_settings_page(services: dict[str, Any], admin_user: dict[str, Any]) -> None:
-    db = services["db"]
-    auth: AuthService = services["auth"]
-    rules: AttendanceRules = services["rules"]
-    student_mgr: StudentManager = services["students"]
-
-    render_page_header(
-        "Admin Settings, Security & Backups",
-        "Manage profile security, biometric privacy settings, session rules, models, and database backups.",
-        badge_text=f"ROLE: {admin_user['role'].upper()}",
-    )
-
-    st.markdown(
-        f"""
-        <div class="glass-panel" style="border-left:4px solid {config.THEME['accent']};">
-            <strong>Admin Profile:</strong> {admin_user['full_name']} &nbsp;|&nbsp;
-            <strong>Username:</strong> <code>{admin_user['username']}</code> &nbsp;|&nbsp;
-            <strong>Role:</strong> <code>{admin_user['role']}</code> &nbsp;|&nbsp;
-            <strong>Last Login:</strong> {admin_user.get('last_login_at') or 'Current Session'}
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    tab_cfg, tab_sess, tab_models, tab_bkp, tab_sec = st.tabs(
-        ["General & Privacy", "Sessions & Rules", "AI Models", "Backup & Restore", "Authentication & Audit"]
-    )
-
-    with tab_cfg:
-        if not has_permission(admin_user["role"], "manage_settings"):
-            st.warning("Permission denied.")
-        else:
-            settings = db.get_all_settings()
-            with st.form("system_settings_form"):
-                inst_name = st.text_input("Institution / Department Name", value=settings.get("institution_name", config.DEFAULT_INSTITUTION_NAME))
-                c1, c2 = st.columns(2)
-                with c1:
-                    backend = st.selectbox(
-                        "Preferred Recognition Backend",
-                        ["sface", "lbph"],
-                        index=0 if settings.get("recognition_backend", "sface") == "sface" else 1,
-                    )
-                    sface_th = st.slider(
-                        "SFace Cosine Threshold (higher = stricter)",
-                        0.25,
-                        0.75,
-                        float(settings.get("sface_cosine_threshold", config.SFACE_COSINE_THRESHOLD)),
-                        0.01,
-                    )
-                    lbph_th = st.slider(
-                        "LBPH Fallback Distance Threshold (lower = stricter)",
-                        30.0,
-                        100.0,
-                        float(settings.get("lbph_confidence_threshold", config.LBPH_CONFIDENCE_THRESHOLD)),
-                        1.0,
-                    )
-                with c2:
-                    cam_idx = st.number_input("Camera Index", min_value=0, max_value=10, value=int(settings.get("camera_index", 0)))
-                    samples_n = st.number_input("Enrollment Samples Needed", min_value=5, max_value=50, value=int(settings.get("samples_needed", config.SAMPLES_NEEDED)))
-                    low_pct = st.slider(
-                        "Low Attendance Alert Threshold (%)",
-                        50.0,
-                        95.0,
-                        float(settings.get("low_attendance_threshold", config.DEFAULT_LOW_ATTENDANCE_PCT)),
-                        1.0,
-                    )
-
-                liveness_on = st.checkbox("Enable Experimental Liveness by Default", value=settings.get("liveness_enabled", "1") == "1")
-                save_unk = st.checkbox("Save Unknown Face Snapshots Locally (off by default for privacy)", value=settings.get("save_unknown_snapshots", "0") == "1")
-
-                if st.form_submit_button("Save Settings", type="primary"):
-                    db.set_setting("institution_name", inst_name.strip())
-                    db.set_setting("recognition_backend", backend)
-                    db.set_setting("sface_cosine_threshold", f"{sface_th:.2f}")
-                    db.set_setting("lbph_confidence_threshold", f"{lbph_th:.1f}")
-                    db.set_setting("camera_index", str(int(cam_idx)))
-                    db.set_setting("samples_needed", str(int(samples_n)))
-                    db.set_setting("low_attendance_threshold", f"{low_pct:.1f}")
-                    db.set_setting("liveness_enabled", "1" if liveness_on else "0")
-                    db.set_setting("save_unknown_snapshots", "1" if save_unk else "0")
-                    db.log_audit(
-                        username=admin_user["username"],
-                        action="UPDATE_SETTINGS",
-                        target_type="app_settings",
-                        details=f"backend={backend}, sface={sface_th:.2f}, liveness={liveness_on}",
-                        admin_id=admin_user["admin_id"],
-                    )
-                    add_notification("System settings updated.", "success")
-                    st.success("Settings saved.")
-
-            st.divider()
-            st.subheader("Add Department")
-            with st.form("add_dept_form"):
-                dc1, dc2 = st.columns(2)
-                d_code = dc1.text_input("Department Code", placeholder="e.g. AI")
-                d_name = dc2.text_input("Department Name", placeholder="e.g. Artificial Intelligence")
-                if st.form_submit_button("Add Department"):
-                    ok, msg = student_mgr.create_department(admin_user, d_code, d_name)
-                    if ok:
-                        add_notification(msg, "success")
-                        st.success(msg)
-                    else:
-                        st.error(msg)
-
-    with tab_sess:
-        sessions = rules.list_sessions(only_active=False)
-        if sessions:
-            st.dataframe(pd.DataFrame(sessions), use_container_width=True, hide_index=True)
-
-        if has_permission(admin_user["role"], "manage_settings"):
-            st.subheader("Create / Update Attendance Session")
-            sess_choices = {"+ Create New Session": None}
-            for s in sessions:
-                sess_choices[f"Edit: {s['name']}"] = s
-            sel_s_lbl = st.selectbox("Action", list(sess_choices.keys()))
-            cur_s = sess_choices[sel_s_lbl]
-
-            with st.form("session_rule_form"):
-                s_name = st.text_input("Session Name", value=cur_s["name"] if cur_s else "")
-                c1, c2, c3 = st.columns(3)
-                s_start = c1.text_input("Start Time (HH:MM:SS)", value=cur_s["start_time"] if cur_s else "09:00:00")
-                s_late = c2.text_input("Late Cutoff (HH:MM:SS)", value=cur_s["late_cutoff_time"] if cur_s else "09:15:00")
-                s_end = c3.text_input("End Time (HH:MM:SS)", value=cur_s["end_time"] if cur_s else "17:00:00")
-                req_entry = st.checkbox("Require Entry before Exit", value=bool(cur_s["require_entry_before_exit"]) if cur_s else True)
-                s_active = st.checkbox("Session Active", value=bool(cur_s["is_active"]) if cur_s else True)
-                if st.form_submit_button("Save Session", type="primary"):
-                    ok, msg = rules.save_session(
-                        actor=admin_user,
-                        name=s_name,
-                        start_time=s_start,
-                        late_cutoff_time=s_late,
-                        end_time=s_end,
-                        require_entry_before_exit=req_entry,
-                        session_id=cur_s["session_id"] if cur_s else None,
-                        is_active=s_active,
-                    )
-                    if ok:
-                        add_notification(msg, "success")
-                        st.success(msg)
-                        st.rerun()
-                    else:
-                        st.error(msg)
-
-    with tab_models:
-        st.subheader("Open-Source Pretrained Models & Licenses")
-        st.dataframe(pd.DataFrame(get_model_status()), use_container_width=True, hide_index=True)
-        if has_permission(admin_user["role"], "manage_settings"):
-            if st.button("Download / Verify Missing Models", type="primary"):
-                with st.spinner("Checking/downloading YuNet, SFace, and MediaPipe FaceLandmarker..."):
-                    res = ensure_models_available()
-                for key, (ok, msg) in res.items():
-                    if ok:
-                        st.success(f"{key}: {msg}")
-                    else:
-                        st.error(f"{key}: {msg}")
-
-    with tab_bkp:
-        if not has_permission(admin_user["role"], "manage_backups"):
-            st.warning("Permission denied.")
-        else:
-            if st.button("Create Database Backup Now", type="primary"):
-                bkp_path = create_backup()
-                db.log_audit(
-                    username=admin_user["username"],
-                    action="CREATE_BACKUP",
-                    target_type="database",
-                    target_id=bkp_path.name,
-                    details="Manual SQLite backup created.",
-                    admin_id=admin_user["admin_id"],
-                )
-                add_notification(f"Backup created: {bkp_path.name}", "success")
-                st.success(f"Backup saved: `{bkp_path.name}`")
-
-            backups = list_backups()
-            if not backups:
-                st.info("No database backups yet.")
-            else:
-                st.dataframe(pd.DataFrame(backups), use_container_width=True, hide_index=True)
-                bkp_map = {b["filename"]: b["path"] for b in backups}
-                sel_bkp = st.selectbox("Select Backup to Restore", list(bkp_map.keys()))
-                confirm_res = st.checkbox("Confirm database restore (creates an automatic pre-restore backup first)")
-                if st.button("Restore Selected Backup", disabled=not confirm_res):
-                    safety = restore_backup(bkp_map[sel_bkp])
-                    db.log_audit(
-                        username=admin_user["username"],
-                        action="RESTORE_BACKUP",
-                        target_type="database",
-                        target_id=sel_bkp,
-                        details=f"Restored backup; pre-restore snapshot: {safety.name}",
-                        admin_id=admin_user["admin_id"],
-                    )
-                    add_notification(f"Restored database from {sel_bkp}.", "warning")
-                    st.success(f"Database restored from `{sel_bkp}`.")
-
-    with tab_sec:
-        st.subheader("Change Your Password")
-        with st.form("change_pw_form"):
-            cur_pw = st.text_input("Current Password", type="password")
-            new_pw = st.text_input("New Password (min 8 chars, upper/lower/digit)", type="password")
-            conf_pw = st.text_input("Confirm New Password", type="password")
-            if st.form_submit_button("Update Password", type="primary"):
-                if new_pw != conf_pw:
-                    st.error("New passwords do not match.")
-                else:
-                    ok, msg = auth.change_password(admin_user["admin_id"], cur_pw, new_pw)
-                    if ok:
-                        add_notification(msg, "success")
-                        st.success(msg)
-                    else:
-                        st.error(msg)
-
-        if has_permission(admin_user["role"], "manage_admins"):
-            st.divider()
-            st.subheader("Administrator Accounts")
-            st.dataframe(pd.DataFrame(auth.list_admins()), use_container_width=True, hide_index=True)
-            with st.form("create_admin_form"):
-                c1, c2, c3, c4 = st.columns(4)
-                u_name = c1.text_input("Username")
-                u_full = c2.text_input("Full Name")
-                u_role = c3.selectbox("Role", ["admin", "operator", "viewer", "super_admin"])
-                u_pw = c4.text_input("Initial Password", type="password")
-                if st.form_submit_button("Create Account"):
-                    ok, msg = auth.create_admin(admin_user, u_name, u_full, u_pw, u_role)
-                    if ok:
-                        add_notification(msg, "success")
-                        st.success(msg)
-                        st.rerun()
-                    else:
-                        st.error(msg)
-
-        if has_permission(admin_user["role"], "view_audit_logs"):
-            st.divider()
-            st.subheader("Security & Administrative Audit Logs")
-            logs = auth.get_audit_logs(limit=150)
-            st.dataframe(pd.DataFrame(logs), use_container_width=True, hide_index=True)
-
-
-# ============================== 7. About Project ==============================
-def render_about_page() -> None:
-    render_page_header(
-        "About Project & Biometric Privacy",
-        "AI-Powered Smart Attendance Management System — Architecture, Licenses & Limitations",
-        badge_text="DOCUMENTATION",
-    )
-    st.markdown(
-        """
-### System Architecture
-- **Frontend & 3D AI Experience**: Streamlit dark glassmorphism UI, custom HTML5 Canvas 3D holographic wireframe scanner, Plotly interactive charts, Pandas analytics.
-- **Computer Vision**: OpenCV **YuNet** (MIT License) for face detection, **SFace** (Apache 2.0) 128-D cosine-similarity embeddings for face recognition, with automatic **Haar Cascade + LBPH** fallback.
-- **Experimental Liveness**: MediaPipe **Face Landmarker** (Apache 2.0) Eye Aspect Ratio blink check, head yaw tracking, and frame-to-frame static presentation variance checks.
-- **Database & Security**: Relational SQLite schema (`WAL` + foreign keys + automated online backups) with **Argon2id** password hashing, role-based access control, and full audit logging.
-- **Reporting**: 9 structured attendance reports exportable to CSV, styled Excel (`.xlsx`), and institutional PDF (ReportLab).
-
-### Biometric Privacy & Retention Policy
-1. **Informed Consent**: Face enrollment requires an explicit biometric consent flag per student.
-2. **Local-Only Processing**: All face images and 128-D embeddings stay strictly on the local machine; no cloud face APIs are used.
-3. **Biometric Erasure**: Administrators can purge a student's biometric dataset & embeddings independently or cascade-delete all data.
-4. **Report Minimization**: Exported CSV, Excel, and PDF reports exclude biometric images and embeddings.
-
-### Honest Technical Limitations
-- **Liveness**: """ + LIVENESS_LIMITATIONS + """
-- **Recognition Accuracy**: Performance depends on webcam resolution, lighting uniformity, and enrollment sample diversity. No biometric classifier is 100% accurate.
-        """
-    )
-
-
-# =================================== Main =====================================
-def main() -> None:
-    apply_custom_styles()
-    ensure_session_notifications()
-    services = get_services()
-    db = services["db"]
-    auth: AuthService = services["auth"]
-
-    admin_user = st.session_state.get("admin_user")
-    if admin_user is None:
-        render_login_screen(auth, db)
-        return
-
-    with st.sidebar:
-        if config.LOGO_PATH.exists():
-            st.image(str(config.LOGO_PATH), width=68)
-        st.markdown("### Smart Attendance AI")
-        st.caption(f"Signed in: **{admin_user['full_name']}** (`{admin_user['role']}`)")
-
-        page = st.radio(
-            "Navigation",
-            [
-                "Dashboard",
-                "Face Recognition",
-                "Student Management",
-                "Attendance Management",
-                "Reports & Analytics",
-                "Admin Settings",
-                "About Project",
-            ],
-            label_visibility="collapsed",
+    if format == "csv":
+        out = services["reports"].export_csv(df, config.EXPORTS_DIR / f"{slug}_{ts_tag}.csv")
+        return FileResponse(str(out), filename=out.name, media_type="text/csv")
+    if format == "xlsx":
+        out = export_dataframe_to_excel(df, summary, config.EXPORTS_DIR / f"{slug}_{ts_tag}.xlsx")
+        return FileResponse(
+            str(out),
+            filename=out.name,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
-        st.divider()
+    out = export_dataframe_to_pdf(df, summary, config.EXPORTS_DIR / f"{slug}_{ts_tag}.pdf")
+    return FileResponse(str(out), filename=out.name, media_type="application/pdf")
 
-    render_notification_panel()
 
-    with st.sidebar:
-        if st.button("Logout", use_container_width=True):
-            auth.logout(admin_user)
-            st.session_state["recog_running"] = False
-            st.session_state["admin_user"] = None
-            st.rerun()
+# =========================== Settings & Backups API ===========================
+@app.get("/api/settings")
+def api_get_settings(admin: dict[str, Any] = Depends(get_current_admin)) -> dict[str, Any]:
+    settings = get_services()["db"].get_all_settings()
+    settings.pop("session_secret", None)
+    return {"settings": settings, "models": get_model_status()}
 
-    if page == "Dashboard":
-        render_dashboard_page(services)
-    elif page == "Face Recognition":
-        render_recognition_page(services, admin_user)
-    elif page == "Student Management":
-        render_student_page(services, admin_user)
-    elif page == "Attendance Management":
-        render_attendance_page(services, admin_user)
-    elif page == "Reports & Analytics":
-        render_reports_page(services, admin_user)
-    elif page == "Admin Settings":
-        render_settings_page(services, admin_user)
-    else:
-        render_about_page()
+
+@app.put("/api/settings")
+def api_update_settings(
+    payload: dict[str, Any],
+    admin: dict[str, Any] = Depends(require_perm("manage_settings")),
+) -> dict[str, str]:
+    db = get_services()["db"]
+    allowed = {
+        "institution_name",
+        "recognition_backend",
+        "sface_cosine_threshold",
+        "lbph_confidence_threshold",
+        "liveness_enabled",
+        "save_unknown_snapshots",
+        "low_attendance_threshold",
+        "camera_index",
+        "samples_needed",
+    }
+    for k, v in payload.items():
+        if k in allowed:
+            db.set_setting(k, str(v))
+    db.log_audit(
+        username=admin["username"],
+        action="UPDATE_SETTINGS",
+        target_type="app_settings",
+        details=f"Updated settings keys: {sorted(set(payload.keys()) & allowed)}",
+        admin_id=admin["admin_id"],
+    )
+    return {"message": "System settings updated."}
+
+
+@app.post("/api/models/download")
+def api_download_models(admin: dict[str, Any] = Depends(require_perm("manage_settings"))) -> dict[str, Any]:
+    res = ensure_models_available(("yunet", "sface"))
+    return {"results": {k: {"ok": v[0], "message": v[1]} for k, v in res.items()}, "models": get_model_status()}
+
+
+@app.get("/api/backups")
+def api_list_backups(admin: dict[str, Any] = Depends(require_perm("manage_backups"))) -> list[dict[str, Any]]:
+    return list_backups()
+
+
+@app.post("/api/backups")
+def api_create_backup(admin: dict[str, Any] = Depends(require_perm("manage_backups"))) -> dict[str, str]:
+    bkp = create_backup()
+    get_services()["db"].log_audit(
+        username=admin["username"],
+        action="CREATE_BACKUP",
+        target_type="database",
+        target_id=bkp.name,
+        details="Database backup created via API.",
+        admin_id=admin["admin_id"],
+    )
+    return {"message": f"Backup created: {bkp.name}", "filename": bkp.name}
+
+
+@app.post("/api/backups/restore")
+def api_restore_backup(
+    payload: RestorePayload,
+    admin: dict[str, Any] = Depends(require_perm("manage_backups")),
+) -> dict[str, str]:
+    safety = restore_backup(payload.backup_path)
+    get_services()["db"].log_audit(
+        username=admin["username"],
+        action="RESTORE_BACKUP",
+        target_type="database",
+        target_id=Path(payload.backup_path).name,
+        details=f"Restored backup; pre-restore snapshot: {safety.name}",
+        admin_id=admin["admin_id"],
+    )
+    return {"message": f"Restored database from {Path(payload.backup_path).name}."}
 
 
 if __name__ == "__main__":
-    main()
+    import uvicorn
+
+    uvicorn.run("app:app", host="0.0.0.0", port=8000, reload=True)

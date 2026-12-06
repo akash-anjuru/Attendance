@@ -1,16 +1,32 @@
-"""Tests for futuristic UI helpers, 3D hologram state mapping, landmarks, and Streamlit page navigation."""
+"""Tests for FastAPI endpoints, dark glassmorphism frontend, and auto-enrolled recognition."""
 
 from __future__ import annotations
 
+import base64
 from pathlib import Path
 
+import cv2
 import numpy as np
-from streamlit.testing.v1 import AppTest
+from fastapi.testclient import TestClient
 
-from recognition import DetectedFace, RecognitionResult
+import app as fastapi_app
+from recognition import DetectedFace, FaceDetector, RecognitionResult
 from recognition.camera_stream import annotate_recognition_frame
 from recognition.liveness import LivenessStatus
-from ui.hologram import _STATE_PALETTE
+
+
+def _textured_portrait_bytes(seed: int = 7) -> bytes:
+    rng = np.random.default_rng(seed)
+    img = np.full((320, 320, 3), 135, dtype=np.uint8)
+    cv2.ellipse(img, (160, 160), (75, 95), 0, 0, 360, (190, 170, 155), -1)
+    cv2.circle(img, (132, 135), 11, (35, 35, 35), -1)
+    cv2.circle(img, (188, 135), 11, (35, 35, 35), -1)
+    cv2.ellipse(img, (160, 165), (10, 18), 0, 0, 360, (140, 115, 105), -1)
+    cv2.ellipse(img, (160, 205), (28, 10), 0, 0, 180, (70, 50, 60), 3)
+    noise = rng.integers(-12, 13, size=img.shape, dtype=np.int16)
+    out = np.clip(img.astype(np.int16) + noise, 0, 255).astype(np.uint8)
+    _, buf = cv2.imencode(".jpg", out)
+    return buf.tobytes()
 
 
 def test_camera_annotation_with_landmarks_and_corner_brackets() -> None:
@@ -46,35 +62,97 @@ def test_camera_annotation_with_landmarks_and_corner_brackets() -> None:
     assert np.any(annotated > 0)
 
 
-def test_hologram_state_palette_covers_all_recognition_events() -> None:
-    expected_states = {"idle", "scanning", "detected", "verified", "unknown", "liveness_failed"}
-    assert expected_states.issubset(set(_STATE_PALETTE.keys()))
+def test_high_res_photo_scaling_in_face_detector() -> None:
+    # Verify large 2400x1800 portrait does not crash and scales cleanly
+    big = np.full((2400, 1800, 3), 120, dtype=np.uint8)
+    det = FaceDetector(prefer_yunet=True)
+    faces = det.detect(big)
+    assert isinstance(faces, list)
 
 
-def test_streamlit_all_pages_render_after_login() -> None:
-    app_path = str(Path(__file__).resolve().parent.parent / "app.py")
-    at = AppTest.from_file(app_path, default_timeout=20)
-    at.run()
-    assert not at.exception
+def test_fastapi_endpoints_auth_dashboard_reports_and_recognition(tmp_path: Path, monkeypatch) -> None:
+    # Isolate database & directories to tmp_path so live attendance.db is untouched
+    from attendance import AttendanceManager, AttendanceRules
+    from authentication import AuthService
+    from dashboard import AttendanceAnalytics
+    from database import initialize_database
+    from recognition import ModelTrainer
+    from reports import ReportGenerator
+    from students import StudentManager
 
-    # Sign in using default admin credentials
-    at.text_input[0].set_value("admin")
-    at.text_input[1].set_value("Admin@123")
-    at.button[0].click()
-    at.run()
-    assert not at.exception
+    db = initialize_database(tmp_path / "api.db", tmp_path / "backups")
+    isolated_services = {
+        "db": db,
+        "auth": AuthService(db),
+        "students": StudentManager(db, dataset_dir=tmp_path / "dataset", profiles_dir=tmp_path / "profiles"),
+        "attendance": AttendanceManager(db),
+        "rules": AttendanceRules(db),
+        "analytics": AttendanceAnalytics(db),
+        "reports": ReportGenerator(db),
+        "trainer": ModelTrainer(db, dataset_dir=tmp_path / "dataset", models_dir=tmp_path / "models"),
+    }
+    monkeypatch.setattr(fastapi_app, "_SERVICES", isolated_services)
 
-    # Navigate across every sidebar radio item
-    pages = [
-        "Dashboard",
-        "Face Recognition",
-        "Student Management",
-        "Attendance Management",
-        "Reports & Analytics",
-        "Admin Settings",
-        "About Project",
-    ]
-    for page_name in pages:
-        at.sidebar.radio[0].set_value(page_name)
-        at.run()
-        assert not at.exception, f"Exception on page {page_name}: {at.exception}"
+    client = TestClient(fastapi_app.app)
+
+    # Static frontend & health check
+    r_home = client.get("/")
+    assert r_home.status_code == 200
+    assert "SmartAttend" in r_home.text
+
+    r_health = client.get("/api/health")
+    assert r_health.status_code == 200
+    assert r_health.json()["status"] == "ok"
+
+    # Unauthenticated access blocked
+    assert client.get("/api/dashboard/overview").status_code == 401
+
+    # Sign in with default admin
+    r_login = client.post("/api/auth/login", json={"username": "admin", "password": "Admin@123"})
+    assert r_login.status_code == 200
+    assert r_login.json()["user"]["role"] == "super_admin"
+
+    # Dashboard overview
+    r_dash = client.get("/api/dashboard/overview")
+    assert r_dash.status_code == 200
+    assert "kpis" in r_dash.json()
+
+    # Recognition status & training
+    r_rec_status = client.get("/api/recognition/status")
+    assert r_rec_status.status_code == 200
+    assert "detector_backend" in r_rec_status.json()
+
+    # Register student with portrait photo + consent
+    photo_bytes = _textured_portrait_bytes()
+    r_reg = client.post(
+        "/api/students",
+        data={
+            "student_id": "555",
+            "full_name": "Kiran Test",
+            "biometric_consent": "true",
+        },
+        files={"profile_photo": ("portrait.jpg", photo_bytes, "image/jpeg")},
+    )
+    assert r_reg.status_code == 200
+
+    # Recognition frame endpoint returns valid structured telemetry
+    b64_img = "data:image/jpeg;base64," + base64.b64encode(photo_bytes).decode("ascii")
+    r_frame = client.post(
+        "/api/recognition/frame",
+        json={"image_base64": b64_img, "mode": "Entry", "require_liveness": False, "liveness_verified": True},
+    )
+    assert r_frame.status_code == 200
+    assert "holo_state" in r_frame.json()
+
+    # Reports preview & exports
+    r_rep = client.get("/api/reports/preview", params={"report_type": "Daily Attendance Report"})
+    assert r_rep.status_code == 200
+    assert r_rep.json()["summary"]["report_title"] == "Daily Attendance Report"
+
+    r_pdf = client.get("/api/reports/export", params={"report_type": "Daily Attendance Report", "format": "pdf"})
+    assert r_pdf.status_code == 200
+    assert r_pdf.content.startswith(b"%PDF-")
+
+    # Settings & Backups
+    assert client.get("/api/settings").status_code == 200
+    assert client.get("/api/backups").status_code == 200

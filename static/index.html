@@ -1,0 +1,782 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SmartAttend AI — Smart Attendance Management System</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- Toast Container -->
+  <div id="toastStack" class="toast-stack" aria-live="polite"></div>
+
+  <!-- ======================== LOGIN PORTAL ======================== -->
+  <section id="loginView" class="login-shell">
+    <div class="login-card glass-card">
+      <div class="login-holo-wrap">
+        <canvas id="loginHoloCanvas" class="holo-canvas-mini"></canvas>
+        <div class="holo-pill"><span class="dot dot-cyan"></span>BIOMETRIC ACCESS PORTAL</div>
+      </div>
+      <div class="login-header">
+        <img src="/assets/logo.png" alt="SmartAttend AI Logo" class="brand-logo-lg" onerror="this.style.display='none'" />
+        <h1>SmartAttend <span class="text-cyan">AI</span></h1>
+        <p id="loginInstName">Department of Information Technology</p>
+      </div>
+      <form id="loginForm" class="stack-form">
+        <label>
+          <span>Administrator Username</span>
+          <input type="text" id="loginUsername" placeholder="admin" required autocomplete="username" />
+        </label>
+        <label>
+          <span>Password</span>
+          <input type="password" id="loginPassword" placeholder="Enter password" required autocomplete="current-password" />
+        </label>
+        <div id="loginError" class="alert alert-danger hidden"></div>
+        <button type="submit" class="btn btn-primary btn-full">Sign In to Command Center</button>
+      </form>
+      <div class="login-hint">
+        Initial default account: <code>admin</code> / <code>Admin@123</code> (change in Admin Settings).
+      </div>
+    </div>
+  </section>
+
+  <!-- ======================== MAIN APP SHELL ======================== -->
+  <div id="appShell" class="app-shell hidden">
+    <!-- Sidebar -->
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-brand">
+        <img src="/assets/logo.png" alt="Logo" class="brand-logo" onerror="this.style.display='none'" />
+        <div>
+          <div class="brand-title">SmartAttend <span class="text-cyan">AI</span></div>
+          <div class="brand-sub" id="sidebarEnvBadge">LOCAL ENGINE</div>
+        </div>
+        <button id="closeSidebarBtn" class="icon-btn mobile-only" aria-label="Close Menu">✕</button>
+      </div>
+
+      <nav class="sidebar-nav" id="sidebarNav">
+        <div class="nav-group-label">OVERVIEW</div>
+        <button class="nav-item active" data-page="dashboard">
+          <span class="nav-ico">◈</span><span>Dashboard</span>
+        </button>
+
+        <div class="nav-group-label">BIOMETRIC AI</div>
+        <button class="nav-item" data-page="recognition">
+          <span class="nav-ico">◎</span><span>3D Face Recognition</span>
+        </button>
+        <button class="nav-item" data-page="attendance">
+          <span class="nav-ico">◷</span><span>Attendance Logs</span>
+        </button>
+
+        <div class="nav-group-label">REGISTRY</div>
+        <button class="nav-item" data-page="students">
+          <span class="nav-ico">❖</span><span>Student Management</span>
+        </button>
+
+        <div class="nav-group-label">INSIGHTS</div>
+        <button class="nav-item" data-page="reports">
+          <span class="nav-ico">▤</span><span>Reports &amp; Analytics</span>
+        </button>
+
+        <div class="nav-group-label">SYSTEM</div>
+        <button class="nav-item" data-page="settings">
+          <span class="nav-ico">⚙</span><span>Admin Settings</span>
+        </button>
+        <button class="nav-item" data-page="about">
+          <span class="nav-ico">ⓘ</span><span>About Project</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="admin-chip">
+          <div class="admin-avatar" id="adminAvatar">A</div>
+          <div class="admin-meta">
+            <div class="admin-name" id="adminDisplayName">Administrator</div>
+            <div class="admin-role"><span class="dot dot-green"></span><span id="adminRoleLabel">super_admin</span></div>
+          </div>
+        </div>
+        <button id="logoutBtn" class="btn btn-ghost btn-full">Sign Out</button>
+      </div>
+    </aside>
+
+    <!-- Workspace Main -->
+    <div class="workspace">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="openSidebarBtn" class="icon-btn mobile-only" aria-label="Open Menu">☰</button>
+          <div class="search-box">
+            <span class="search-ico">⌕</span>
+            <input type="text" id="globalSearchInput" placeholder="Search students by ID or name..." />
+            <span class="kbd-chip">↵</span>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <span class="status-pill" id="headerEnginePill">
+            <span class="dot dot-green"></span>
+            <span id="headerEngineText">YUNET + SFACE READY</span>
+          </span>
+          <button id="notifToggleBtn" class="icon-btn" title="Notifications">
+            🔔 <span class="badge-count" id="notifCountBadge">0</span>
+          </button>
+          <button id="refreshPageBtn" class="btn btn-ghost btn-sm">↻ Refresh</button>
+        </div>
+      </header>
+
+      <!-- Notification Drawer -->
+      <div id="notifDrawer" class="notif-drawer glass-card hidden">
+        <div class="panel-head">
+          <h3>System Notifications</h3>
+          <button id="clearNotifBtn" class="btn btn-ghost btn-sm">Clear</button>
+        </div>
+        <div id="notifList" class="notif-list"></div>
+      </div>
+
+      <!-- Dynamic Page Container -->
+      <main class="page-content">
+        <!-- ==================== 1. DASHBOARD ==================== -->
+        <section id="page-dashboard" class="page-section active">
+          <div class="page-banner glass-card">
+            <div>
+              <h2>Executive AI Command Dashboard</h2>
+              <p>Real-time attendance telemetry, glassmorphism analytics, and department readiness.</p>
+            </div>
+            <span class="status-pill"><span class="dot dot-cyan"></span>LIVE DATABASE TELEMETRY</span>
+          </div>
+
+          <!-- 5 Glassmorphism KPI Cards with Animated Counters + Sparklines -->
+          <div class="kpi-grid">
+            <div class="kpi-card glass-card">
+              <div class="kpi-top">
+                <span class="kpi-title">Registered Students</span>
+                <span class="kpi-pill pill-blue" id="kpiEnrolledBadge">0 face-ready</span>
+              </div>
+              <div class="kpi-number" data-counter="0" id="kpiTotalStudents">0</div>
+              <div class="kpi-sub text-cyan" id="kpiPendingNote">Active student profiles</div>
+              <svg class="kpi-wave" viewBox="0 0 220 46" preserveAspectRatio="none">
+                <defs>
+                  <linearGradient id="waveBlue" x1="0" y1="0" x2="1" y2="0">
+                    <stop offset="0%" stop-color="#6366F1" />
+                    <stop offset="100%" stop-color="#22D3EE" />
+                  </linearGradient>
+                </defs>
+                <path d="M0,34 C40,12 80,40 120,22 C160,4 190,30 220,14 L220,46 L0,46 Z" fill="url(#waveBlue)" opacity="0.22" />
+                <path d="M0,34 C40,12 80,40 120,22 C160,4 190,30 220,14" fill="none" stroke="url(#waveBlue)" stroke-width="2.5" />
+              </svg>
+            </div>
+
+            <div class="kpi-card glass-card">
+              <div class="kpi-top">
+                <span class="kpi-title">Present Today</span>
+                <span class="kpi-pill pill-green" id="kpiLateBadge">0 late</span>
+              </div>
+              <div class="kpi-number" data-counter="0" id="kpiPresentToday">0</div>
+              <div class="kpi-sub text-green" id="kpiTodayDate">Today's verified check-ins</div>
+              <div class="dot-matrix" id="kpiDotMatrix" aria-hidden="true"></div>
+            </div>
+
+            <div class="kpi-card glass-card">
+              <div class="kpi-top">
+                <span class="kpi-title">Entry / Exit Flow</span>
+                <span class="kpi-pill pill-cyan" id="kpiLeaveBadge">0 leave</span>
+              </div>
+              <div class="kpi-number"><span id="kpiEntries">0</span> <span class="slash">/</span> <span id="kpiExits">0</span></div>
+              <div class="kpi-sub text-cyan">Entries vs Exits recorded today</div>
+              <svg class="kpi-wave" viewBox="0 0 220 46" preserveAspectRatio="none">
+                <defs>
+                  <linearGradient id="waveGreen" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="#10B981" stop-opacity="0.45" />
+                    <stop offset="100%" stop-color="#10B981" stop-opacity="0.02" />
+                  </linearGradient>
+                </defs>
+                <path d="M0,36 C35,14 75,34 115,18 C155,6 185,32 220,16 L220,46 L0,46 Z" fill="url(#waveGreen)" />
+                <path d="M0,36 C35,14 75,34 115,18 C155,6 185,32 220,16" fill="none" stroke="#10B981" stroke-width="2.5" />
+              </svg>
+            </div>
+
+            <div class="kpi-card glass-card">
+              <div class="kpi-top">
+                <span class="kpi-title">Attendance Rate</span>
+                <span class="kpi-pill pill-amber" id="kpiAlertThreshBadge">Alert &lt; 75%</span>
+              </div>
+              <div class="kpi-number"><span id="kpiOverallPct">0.0</span><span class="pct-sym">%</span></div>
+              <div class="kpi-sub text-amber">Overall recorded attendance</div>
+              <svg class="kpi-wave" viewBox="0 0 220 46" preserveAspectRatio="none">
+                <path d="M0,26 L44,18 L88,30 L132,34 L176,22 L220,12" fill="none" stroke="#22D3EE" stroke-width="2" stroke-dasharray="4 4" />
+              </svg>
+            </div>
+
+            <div class="kpi-card glass-card">
+              <div class="kpi-top">
+                <span class="kpi-title">Absent Today</span>
+                <span class="kpi-pill pill-red" id="kpiSessionState">Session Active</span>
+              </div>
+              <div class="kpi-number" data-counter="0" id="kpiAbsentToday">0</div>
+              <div class="kpi-sub text-muted">Finalized after session end</div>
+              <svg class="kpi-wave" viewBox="0 0 220 46" preserveAspectRatio="none">
+                <path d="M0,32 C55,30 110,16 165,24 C190,28 205,20 220,22" fill="none" stroke="#EF4444" stroke-width="2.2" opacity="0.8" />
+              </svg>
+            </div>
+          </div>
+
+          <!-- Middle Row: Donut + Smooth Gradient Flow Chart -->
+          <div class="bento-mid">
+            <div class="glass-card chart-card">
+              <div class="panel-head">
+                <h3>Today's Attendance Breakdown</h3>
+                <span class="chip-muted" id="donutDateChip">Today</span>
+              </div>
+              <div class="donut-layout">
+                <div id="donutChartWrap" class="donut-wrap"></div>
+                <div id="donutLegend" class="donut-legend"></div>
+              </div>
+            </div>
+
+            <div class="glass-card chart-card">
+              <div class="panel-head">
+                <h3>Attendance Flow &amp; Trends</h3>
+                <div class="seg-tabs" id="trendRangeTabs">
+                  <button class="seg-btn active" data-range="daily">Daily</button>
+                  <button class="seg-btn" data-range="weekly">Weekly</button>
+                  <button class="seg-btn" data-range="monthly">Monthly</button>
+                </div>
+              </div>
+              <div class="flow-metrics" id="flowStageMetrics"></div>
+              <div id="flowChartWrap" class="flow-chart-wrap"></div>
+            </div>
+          </div>
+
+          <!-- Bottom 3-Column Bento -->
+          <div class="bento-bot">
+            <div class="glass-card chart-card">
+              <div class="panel-head">
+                <h3>Department Attendance %</h3>
+                <span class="chip-muted">All Depts</span>
+              </div>
+              <div id="deptBarsWrap" class="dept-bars"></div>
+            </div>
+
+            <div class="glass-card chart-card">
+              <div class="panel-head">
+                <h3>Biometric &amp; Status Mix</h3>
+                <span class="chip-muted">Live Split</span>
+              </div>
+              <div id="bubbleClusterWrap" class="bubble-wrap"></div>
+            </div>
+
+            <div class="glass-card chart-card">
+              <div class="panel-head">
+                <h3>Recent Check-Ins</h3>
+                <button class="btn btn-ghost btn-sm" id="jumpAttendanceBtn">View All</button>
+              </div>
+              <div id="recentActivityFeed" class="activity-feed"></div>
+            </div>
+          </div>
+
+          <!-- Low Attendance Alerts Table -->
+          <div class="glass-card table-card">
+            <div class="panel-head">
+              <h3>Low Attendance Alerts</h3>
+              <span class="chip-muted" id="lowAlertSummary">Checking thresholds...</span>
+            </div>
+            <div class="table-wrap" id="lowAlertTableWrap"></div>
+          </div>
+        </section>
+
+        <!-- ==================== 2. 3D FACE RECOGNITION ==================== -->
+        <section id="page-recognition" class="page-section">
+          <div class="page-banner glass-card">
+            <div>
+              <h2>3D AI Face Recognition Studio</h2>
+              <p>Live YuNet + SFace recognition, facial landmark overlay, and state-reactive 3D hologram.</p>
+            </div>
+            <span class="status-pill" id="recCamStatusPill"><span class="dot dot-muted"></span>CAMERA STANDBY</span>
+          </div>
+
+          <div id="pendingEnrollBanner" class="alert alert-warn hidden"></div>
+
+          <div class="recog-grid">
+            <!-- Left/Center Camera Stage -->
+            <div class="glass-card cam-stage-card cam-state-idle" id="camStageCard">
+              <div class="panel-head">
+                <div>
+                  <h3>Live Biometric Camera Feed</h3>
+                  <span class="text-muted" id="recEngineMeta">Detector: -- | Recognizer: -- | Enrolled: 0</span>
+                </div>
+                <div class="btn-row">
+                  <button id="startCamBtn" class="btn btn-primary">▶ Start Camera</button>
+                  <button id="stopCamBtn" class="btn btn-danger" disabled>■ Stop</button>
+                </div>
+              </div>
+
+              <div class="video-stage">
+                <video id="recVideo" autoplay playsinline muted class="hidden"></video>
+                <canvas id="recOverlayCanvas" class="rec-canvas"></canvas>
+                <div id="camStandbyOverlay" class="cam-standby">
+                  <div class="standby-ring"></div>
+                  <p>Click <strong>Start Camera</strong> to activate live browser webcam scanning</p>
+                </div>
+              </div>
+
+              <div class="hud-meters">
+                <div class="meter-row">
+                  <span id="recConfidenceLabel">Confidence / Similarity: 0%</span>
+                  <span id="recLivenessTelemetry">Motion Check: Standby</span>
+                </div>
+                <div class="progress-track">
+                  <div id="recConfidenceBar" class="progress-fill" style="width: 0%"></div>
+                </div>
+              </div>
+
+              <div id="recEventBanner" class="alert alert-info">
+                Ready. Select Entry or Exit mode and start camera.
+              </div>
+
+              <!-- Photo Upload Fallback -->
+              <details class="sub-expander">
+                <summary>Single-Frame Photo Recognition (Fallback / Diagnostic)</summary>
+                <div class="inline-upload">
+                  <input type="file" id="recPhotoUpload" accept="image/*" />
+                  <button id="recPhotoTestBtn" class="btn btn-ghost">Analyze Photo</button>
+                </div>
+              </details>
+            </div>
+
+            <!-- Right 3D Holographic Scanner + Controls -->
+            <div class="recog-side">
+              <div class="glass-card holo-panel">
+                <div class="holo-top-bar">
+                  <span class="holo-pill" id="holoStateBadge"><span class="dot dot-blue"></span>STANDBY // READY</span>
+                  <span class="text-muted" id="holoScoreChip">3D MESH</span>
+                </div>
+                <canvas id="recHoloCanvas" class="holo-canvas-main"></canvas>
+                <div class="holo-readout" id="holoReadout">
+                  <div class="holo-readout-title" id="holoTitle">AI Vision Neural Scanner</div>
+                  <div class="holo-readout-sub" id="holoSub">Awaiting camera stream...</div>
+                </div>
+              </div>
+
+              <div id="verifiedIdentityCard" class="glass-card identity-card hidden"></div>
+
+              <div class="glass-card control-panel">
+                <h3>Scanner Configuration</h3>
+                <div class="stack-form">
+                  <label>
+                    <span>Attendance Session</span>
+                    <select id="recSessionSelect"></select>
+                  </label>
+                  <div class="radio-pills">
+                    <label class="pill-choice"><input type="radio" name="recMode" value="Entry" checked /> Entry</label>
+                    <label class="pill-choice"><input type="radio" name="recMode" value="Exit" /> Exit</label>
+                  </div>
+                  <label class="check-row">
+                    <input type="checkbox" id="recRequireLiveness" checked />
+                    <span>Require Experimental Motion / Liveness Check</span>
+                  </label>
+                  <button id="trainModelsBtn" class="btn btn-primary btn-full">⚡ Sync Photos &amp; Train Recognizer</button>
+                  <div id="trainReportBox" class="text-muted small-note"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== 3. STUDENT MANAGEMENT ==================== -->
+        <section id="page-students" class="page-section">
+          <div class="page-banner glass-card">
+            <div>
+              <h2>Student &amp; Biometric Registry</h2>
+              <p>Register students, auto-enroll photos, capture multi-angle face samples, and manage privacy.</p>
+            </div>
+            <span class="status-pill"><span class="dot dot-cyan"></span>CONSENT &amp; BIOMETRIC PRIVACY</span>
+          </div>
+
+          <div class="seg-tabs mb-16" id="studentSubTabs">
+            <button class="seg-btn active" data-stab="directory">Directory &amp; Profiles</button>
+            <button class="seg-btn" data-stab="register">Register Student</button>
+            <button class="seg-btn" data-stab="enroll">Webcam / Photo Enrollment</button>
+            <button class="seg-btn" data-stab="manage">Edit / Privacy / Delete</button>
+          </div>
+
+          <!-- Subtab: Directory -->
+          <div class="stab-panel active" id="stab-directory">
+            <div class="glass-card filter-bar">
+              <input type="text" id="stuSearchInput" placeholder="Search by Student ID or Name..." />
+              <select id="stuDeptFilter"><option value="">All Departments</option></select>
+              <label class="check-row"><input type="checkbox" id="stuActiveOnly" checked /><span>Active Only</span></label>
+            </div>
+            <div class="split-2">
+              <div class="glass-card table-card">
+                <div class="panel-head"><h3>Students Directory</h3><span class="chip-muted" id="stuCountChip">0 students</span></div>
+                <div class="table-wrap" id="stuTableWrap"></div>
+              </div>
+              <div class="glass-card" id="stuProfileInspector">
+                <h3>Student Profile Inspector</h3>
+                <p class="text-muted">Click any student row to inspect profile, consent status, and attendance history.</p>
+              </div>
+            </div>
+          </div>
+
+          <!-- Subtab: Register -->
+          <div class="stab-panel" id="stab-register">
+            <div class="glass-card">
+              <h3>Register New Student</h3>
+              <form id="registerStudentForm" class="grid-form">
+                <label><span>Student ID (numeric)*</span><input type="number" id="regSid" required min="1" /></label>
+                <label><span>Full Name*</span><input type="text" id="regName" required /></label>
+                <label><span>Department</span><select id="regDept"></select></label>
+                <label><span>Academic Year</span><input type="text" id="regYear" placeholder="e.g. 4th Year" /></label>
+                <label><span>Section</span><input type="text" id="regSection" placeholder="e.g. A" /></label>
+                <label><span>Email Address</span><input type="email" id="regEmail" placeholder="student@college.edu" /></label>
+                <label><span>Contact Number</span><input type="text" id="regPhone" placeholder="+91 9876543210" /></label>
+                <label><span>Enrollment Date</span><input type="date" id="regEnrollDate" /></label>
+                <label class="full-span">
+                  <span>Profile Photo (automatically enrolled for recognition if consent is checked)</span>
+                  <input type="file" id="regPhotoFile" accept="image/*" />
+                </label>
+                <label class="check-row full-span">
+                  <input type="checkbox" id="regConsent" />
+                  <span>Student provided informed biometric consent for local facial attendance enrollment.</span>
+                </label>
+                <div class="full-span"><button type="submit" class="btn btn-primary">Register Student</button></div>
+              </form>
+            </div>
+          </div>
+
+          <!-- Subtab: Enroll -->
+          <div class="stab-panel" id="stab-enroll">
+            <div class="split-2">
+              <div class="glass-card">
+                <h3>Live Webcam Face Capture</h3>
+                <label class="mb-12">
+                  <span>Select Student</span>
+                  <select id="enrollStudentSelect"></select>
+                </label>
+                <label class="check-row mb-12">
+                  <input type="checkbox" id="enrollReplaceExisting" checked />
+                  <span>Replace existing face samples</span>
+                </label>
+                <div class="video-stage video-stage-sm">
+                  <video id="enrollVideo" autoplay playsinline muted></video>
+                </div>
+                <div class="btn-row mt-12">
+                  <button id="enrollStartCamBtn" class="btn btn-ghost">Start Preview</button>
+                  <button id="enrollCaptureBurstBtn" class="btn btn-primary" disabled>Capture 8 Samples &amp; Train</button>
+                  <button id="enrollStopCamBtn" class="btn btn-danger" disabled>Stop</button>
+                </div>
+                <div id="enrollLiveStatus" class="text-muted small-note mt-12"></div>
+              </div>
+
+              <div class="glass-card">
+                <h3>Upload Multiple Face Photos</h3>
+                <p class="text-muted">Upload 1–10 clear photos (frontal &amp; slight angles). Blurry or dark photos are automatically rejected.</p>
+                <input type="file" id="enrollMultiFiles" accept="image/*" multiple class="mb-12" />
+                <button id="enrollUploadBtn" class="btn btn-primary">Enroll Uploaded Photos &amp; Train</button>
+                <div id="enrollUploadResult" class="text-muted small-note mt-12"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Subtab: Edit / Delete -->
+          <div class="stab-panel" id="stab-manage">
+            <div class="glass-card">
+              <h3>Edit Student / Biometric Privacy Controls</h3>
+              <label class="mb-12"><span>Select Student</span><select id="manageStudentSelect"></select></label>
+              <form id="editStudentForm" class="grid-form">
+                <label><span>Full Name*</span><input type="text" id="editName" required /></label>
+                <label><span>Department</span><select id="editDept"></select></label>
+                <label><span>Academic Year</span><input type="text" id="editYear" /></label>
+                <label><span>Section</span><input type="text" id="editSection" /></label>
+                <label><span>Email</span><input type="email" id="editEmail" /></label>
+                <label><span>Contact Number</span><input type="text" id="editPhone" /></label>
+                <label class="check-row"><input type="checkbox" id="editConsent" /><span>Biometric Consent Granted</span></label>
+                <label class="check-row"><input type="checkbox" id="editActive" /><span>Student Active</span></label>
+                <label class="full-span"><span>Update Profile Photo (optional)</span><input type="file" id="editPhotoFile" accept="image/*" /></label>
+                <div class="full-span"><button type="submit" class="btn btn-primary">Save Changes</button></div>
+              </form>
+
+              <div class="danger-zone">
+                <div>
+                  <h4>Delete Biometrics Only</h4>
+                  <p class="text-muted">Removes face images and embeddings while keeping attendance history.</p>
+                  <button id="purgeBiometricsBtn" class="btn btn-ghost">Delete Biometric Data Only</button>
+                </div>
+                <div>
+                  <h4>Delete Student Permanently</h4>
+                  <p class="text-muted">Removes student profile, face samples, embeddings, and attendance cascade.</p>
+                  <button id="deleteStudentBtn" class="btn btn-danger">Delete Student Permanently</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== 4. ATTENDANCE MANAGEMENT ==================== -->
+        <section id="page-attendance" class="page-section">
+          <div class="page-banner glass-card">
+            <div>
+              <h2>Smart Attendance Operations</h2>
+              <p>Inspect Entry/Exit logs, apply audited overrides, finalize absent students, and review alerts.</p>
+            </div>
+            <span class="status-pill"><span class="dot dot-green"></span>ENTRY BEFORE EXIT ENFORCED</span>
+          </div>
+
+          <div class="seg-tabs mb-16" id="attSubTabs">
+            <button class="seg-btn active" data-atab="logs">Attendance History</button>
+            <button class="seg-btn" data-atab="override">Manual Correction / Leave</button>
+            <button class="seg-btn" data-atab="finalize">Session Finalization</button>
+            <button class="seg-btn" data-atab="unknown">Unknown Face Alerts</button>
+          </div>
+
+          <div class="atab-panel active" id="atab-logs">
+            <div class="glass-card filter-bar">
+              <input type="date" id="attFromDate" />
+              <input type="date" id="attToDate" />
+              <select id="attDeptFilter"><option value="">All Departments</option></select>
+              <select id="attModeFilter">
+                <option value="">All Modes</option>
+                <option value="Entry">Entry</option>
+                <option value="Exit">Exit</option>
+                <option value="Manual">Manual</option>
+                <option value="Leave">Leave</option>
+              </select>
+              <select id="attStatusFilter">
+                <option value="">All Statuses</option>
+                <option value="Present">Present</option>
+                <option value="Late">Late</option>
+                <option value="Absent">Absent</option>
+                <option value="Leave">Leave</option>
+              </select>
+              <button id="attFilterBtn" class="btn btn-primary">Filter</button>
+            </div>
+            <div class="glass-card table-card">
+              <div class="table-wrap" id="attTableWrap"></div>
+            </div>
+          </div>
+
+          <div class="atab-panel" id="atab-override">
+            <div class="glass-card">
+              <h3>Manual Attendance Correction / Leave Marking</h3>
+              <form id="overrideForm" class="grid-form">
+                <label><span>Student</span><select id="ovStudent"></select></label>
+                <label><span>Session</span><select id="ovSession"></select></label>
+                <label><span>Date</span><input type="date" id="ovDate" required /></label>
+                <label><span>Time (HH:MM:SS)</span><input type="text" id="ovTime" /></label>
+                <label><span>Mode</span><select id="ovMode"><option>Manual</option><option>Entry</option><option>Exit</option><option>Leave</option></select></label>
+                <label><span>Status</span><select id="ovStatus"><option>Present</option><option>Late</option><option>Leave</option><option>Absent</option></select></label>
+                <label class="full-span"><span>Audit Reason*</span><input type="text" id="ovReason" required placeholder="e.g. Medical leave approved / Camera maintenance" /></label>
+                <div class="full-span"><button type="submit" class="btn btn-primary">Apply Audited Correction</button></div>
+              </form>
+            </div>
+          </div>
+
+          <div class="atab-panel" id="atab-finalize">
+            <div class="glass-card">
+              <h3>End-of-Session Absent Finalization</h3>
+              <p class="text-muted">Students without Entry or Leave are marked Absent ONLY after the session end time has passed.</p>
+              <div class="grid-form">
+                <label><span>Session Date</span><input type="date" id="finDate" /></label>
+                <label><span>Session</span><select id="finSession"></select></label>
+                <div class="full-span"><button id="finalizeBtn" class="btn btn-primary">Finalize Absent Students</button></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="atab-panel" id="atab-unknown">
+            <div class="glass-card table-card">
+              <h3>Unknown Face Detection Log</h3>
+              <div class="table-wrap" id="unknownLogsWrap"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== 5. REPORTS & ANALYTICS ==================== -->
+        <section id="page-reports" class="page-section">
+          <div class="page-banner glass-card">
+            <div>
+              <h2>Reports &amp; Biometric-Free Exports</h2>
+              <p>Generate all 9 institutional attendance reports and export to CSV, Excel (.xlsx), or PDF.</p>
+            </div>
+            <span class="status-pill"><span class="dot dot-cyan"></span>CSV · XLSX · PDF</span>
+          </div>
+
+          <div class="glass-card filter-bar">
+            <select id="repTypeSelect"></select>
+            <input type="date" id="repStartDate" />
+            <input type="date" id="repEndDate" />
+            <select id="repDeptFilter"><option value="">All Departments</option></select>
+            <select id="repStuFilter"><option value="">All Students</option></select>
+            <button id="repGenerateBtn" class="btn btn-primary">Generate</button>
+          </div>
+
+          <div class="kpi-grid kpi-grid-3">
+            <div class="glass-card kpi-card"><div class="kpi-title">Institution</div><div class="kpi-sub text-cyan" id="repSumInst">--</div></div>
+            <div class="glass-card kpi-card"><div class="kpi-title">Matching Rows</div><div class="kpi-number" id="repSumRows">0</div></div>
+            <div class="glass-card kpi-card"><div class="kpi-title">Attendance %</div><div class="kpi-number" id="repSumPct">--</div></div>
+          </div>
+
+          <div class="glass-card table-card">
+            <div class="panel-head">
+              <h3>Report Preview</h3>
+              <div class="btn-row">
+                <button class="btn btn-ghost" id="exportCsvBtn">⬇ CSV</button>
+                <button class="btn btn-ghost" id="exportXlsxBtn">⬇ Excel (.xlsx)</button>
+                <button class="btn btn-primary" id="exportPdfBtn">⬇ PDF Report</button>
+              </div>
+            </div>
+            <div class="table-wrap" id="repTableWrap"></div>
+          </div>
+        </section>
+
+        <!-- ==================== 6. ADMIN SETTINGS ==================== -->
+        <section id="page-settings" class="page-section">
+          <div class="page-banner glass-card">
+            <div>
+              <h2>Admin Settings, Security &amp; Backups</h2>
+              <p>Configure recognition thresholds, session timing, privacy rules, passwords, and SQLite backups.</p>
+            </div>
+            <span class="status-pill" id="settingsRolePill"><span class="dot dot-green"></span>ADMIN</span>
+          </div>
+
+          <div class="seg-tabs mb-16" id="settingsSubTabs">
+            <button class="seg-btn active" data-cfgtab="general">General &amp; Privacy</button>
+            <button class="seg-btn" data-cfgtab="sessions">Sessions &amp; Depts</button>
+            <button class="seg-btn" data-cfgtab="models">AI Models</button>
+            <button class="seg-btn" data-cfgtab="backups">Backup &amp; Restore</button>
+            <button class="seg-btn" data-cfgtab="security">Security &amp; Audit</button>
+          </div>
+
+          <div class="cfgtab-panel active" id="cfgtab-general">
+            <div class="glass-card">
+              <h3>Recognition &amp; Biometric Privacy Settings</h3>
+              <form id="settingsForm" class="grid-form">
+                <label><span>Institution Name</span><input type="text" id="cfgInstitution" /></label>
+                <label>
+                  <span>Recognition Backend</span>
+                  <select id="cfgBackend"><option value="sface">SFace (Deep Embeddings)</option><option value="lbph">LBPH (Fallback)</option></select>
+                </label>
+                <label><span>SFace Cosine Threshold (0.25–0.75)</span><input type="number" step="0.01" min="0.25" max="0.75" id="cfgSfaceThresh" /></label>
+                <label><span>LBPH Threshold (30–100)</span><input type="number" step="1" min="30" max="100" id="cfgLbphThresh" /></label>
+                <label><span>Low Attendance Alert %</span><input type="number" step="1" min="40" max="95" id="cfgLowPct" /></label>
+                <label><span>Enrollment Samples Needed</span><input type="number" min="1" max="50" id="cfgSamplesNeeded" /></label>
+                <label class="check-row"><input type="checkbox" id="cfgLiveness" /><span>Enable Experimental Liveness by Default</span></label>
+                <label class="check-row"><input type="checkbox" id="cfgSaveUnknown" /><span>Save Unknown Face Snapshots Locally</span></label>
+                <div class="full-span"><button type="submit" class="btn btn-primary">Save Settings</button></div>
+              </form>
+            </div>
+          </div>
+
+          <div class="cfgtab-panel" id="cfgtab-sessions">
+            <div class="split-2">
+              <div class="glass-card">
+                <h3>Attendance Sessions</h3>
+                <div class="table-wrap mb-12" id="sessionsTableWrap"></div>
+                <form id="sessionForm" class="grid-form">
+                  <label><span>Session Name</span><input type="text" id="sessName" required /></label>
+                  <label><span>Start (HH:MM:SS)</span><input type="text" id="sessStart" value="09:00:00" /></label>
+                  <label><span>Late Cutoff (HH:MM:SS)</span><input type="text" id="sessLate" value="09:15:00" /></label>
+                  <label><span>End (HH:MM:SS)</span><input type="text" id="sessEnd" value="17:00:00" /></label>
+                  <label class="check-row full-span"><input type="checkbox" id="sessReqEntry" checked /><span>Require Entry before Exit</span></label>
+                  <div class="full-span"><button type="submit" class="btn btn-primary">Add / Save Session</button></div>
+                </form>
+              </div>
+              <div class="glass-card">
+                <h3>Add Department</h3>
+                <form id="deptForm" class="stack-form">
+                  <label><span>Department Code</span><input type="text" id="deptCode" placeholder="e.g. AI" required /></label>
+                  <label><span>Department Name</span><input type="text" id="deptName" placeholder="e.g. Artificial Intelligence" required /></label>
+                  <button type="submit" class="btn btn-primary">Create Department</button>
+                </form>
+              </div>
+            </div>
+          </div>
+
+          <div class="cfgtab-panel" id="cfgtab-models">
+            <div class="glass-card">
+              <div class="panel-head">
+                <h3>Open-Source Models &amp; Licenses</h3>
+                <button id="downloadModelsBtn" class="btn btn-primary">Verify / Download YuNet &amp; SFace</button>
+              </div>
+              <div class="table-wrap" id="modelsTableWrap"></div>
+            </div>
+          </div>
+
+          <div class="cfgtab-panel" id="cfgtab-backups">
+            <div class="glass-card">
+              <div class="panel-head">
+                <h3>SQLite Database Backups &amp; Restore</h3>
+                <button id="createBackupBtn" class="btn btn-primary">Create Backup Now</button>
+              </div>
+              <div class="table-wrap mb-12" id="backupsTableWrap"></div>
+              <div class="inline-upload">
+                <select id="restoreSelect"></select>
+                <button id="restoreBackupBtn" class="btn btn-danger">Restore Selected Backup</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="cfgtab-panel" id="cfgtab-security">
+            <div class="split-2">
+              <div class="glass-card">
+                <h3>Change Password</h3>
+                <form id="changePwForm" class="stack-form">
+                  <label><span>Current Password</span><input type="password" id="curPw" required /></label>
+                  <label><span>New Password (8+ chars, upper/lower/digit)</span><input type="password" id="newPw" required /></label>
+                  <button type="submit" class="btn btn-primary">Update Password</button>
+                </form>
+              </div>
+              <div class="glass-card">
+                <h3>Create Administrator Account</h3>
+                <form id="createAdminForm" class="grid-form">
+                  <label><span>Username</span><input type="text" id="newAdminUser" required /></label>
+                  <label><span>Full Name</span><input type="text" id="newAdminName" required /></label>
+                  <label><span>Role</span><select id="newAdminRole"><option>admin</option><option>operator</option><option>viewer</option><option>super_admin</option></select></label>
+                  <label><span>Initial Password</span><input type="password" id="newAdminPw" required /></label>
+                  <div class="full-span"><button type="submit" class="btn btn-primary">Create Account</button></div>
+                </form>
+              </div>
+            </div>
+            <div class="glass-card table-card mt-16">
+              <h3>Security &amp; Administrative Audit Logs</h3>
+              <div class="table-wrap" id="auditLogsWrap"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== 7. ABOUT PROJECT ==================== -->
+        <section id="page-about" class="page-section">
+          <div class="page-banner glass-card">
+            <div>
+              <h2>About Project &amp; Biometric Privacy</h2>
+              <p>AI-Powered Smart Attendance Management System — FastAPI + Vercel &amp; Local Vision Engine</p>
+            </div>
+            <span class="status-pill"><span class="dot dot-cyan"></span>DOCUMENTATION</span>
+          </div>
+          <div class="split-2">
+            <div class="glass-card">
+              <h3>Architecture &amp; Model Licenses</h3>
+              <ul class="clean-list">
+                <li><strong>Backend</strong>: FastAPI REST API + signed HMAC session cookies + SQLite (WAL + foreign keys + automated online backups).</li>
+                <li><strong>Face Detection</strong>: OpenCV <strong>YuNet</strong> (MIT License) with auto-scaling for high-res photos &amp; Haar fallback.</li>
+                <li><strong>Face Recognition</strong>: OpenCV <strong>SFace</strong> (Apache 2.0) 128-D cosine-similarity embeddings + optional LBPH fallback.</li>
+                <li><strong>Frontend</strong>: Dark glassmorphism SaaS dashboard, animated counters, clean SVG charts, browser webcam capture, and 3D holographic mesh scanner.</li>
+                <li><strong>Exports</strong>: CSV, styled Excel (OpenPyXL), and institutional PDF (ReportLab).</li>
+              </ul>
+            </div>
+            <div class="glass-card">
+              <h3>Privacy Policy &amp; Honest Limitations</h3>
+              <ul class="clean-list">
+                <li><strong>Informed Consent</strong>: Face enrollment requires explicit student biometric consent.</li>
+                <li><strong>Biometric Minimization</strong>: Reports &amp; exports never contain face images or 128-D embeddings.</li>
+                <li><strong>Biometric Erasure</strong>: Admins can purge biometric samples independently or delete all student records.</li>
+                <li><strong>Liveness Limitation</strong>: Standard RGB motion/blink checks discourage casual printed-photo spoofing, but cannot guarantee protection against video replays or 3D masks.</li>
+                <li><strong>Vercel Serverless Note</strong>: On Vercel Hobby deployments, <code>/tmp</code> SQLite storage is ephemeral across cold starts; for persistent cloud attendance, run locally or attach a managed database.</li>
+              </ul>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

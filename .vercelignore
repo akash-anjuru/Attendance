@@ -1,0 +1,17 @@
+.git/
+.pytest_cache/
+__pycache__/
+*.pyc
+.venv/
+venv/
+dataset/
+backups/
+exports/
+models/*.onnx
+models/*.task
+models/*.yml
+*.db
+*.db-wal
+*.db-shm
+tests/
+trainer.yml

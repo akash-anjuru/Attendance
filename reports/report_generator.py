@@ -6,11 +6,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
 
-import pandas as pd
-
 import config
-from dashboard.analytics import AttendanceAnalytics
 from database.database import DatabaseManager
+from reports.table_frame import TableFrame
 
 REPORT_TYPES = [
     "Daily Attendance Report",
@@ -26,11 +24,10 @@ REPORT_TYPES = [
 
 
 class ReportGenerator:
-    """Queries SQLite to build filtered DataFrames and summary statistics for all 9 reports."""
+    """Queries SQLite to build filtered tables and summary statistics for all 9 reports."""
 
     def __init__(self, db: DatabaseManager) -> None:
         self.db = db
-        self.analytics = AttendanceAnalytics(db)
 
     def generate(
         self,
@@ -39,8 +36,8 @@ class ReportGenerator:
         end_date: Optional[str] = None,
         student_id: Optional[int] = None,
         department_id: Optional[int] = None,
-    ) -> tuple[pd.DataFrame, dict[str, Any]]:
-        """Generate a (DataFrame, summary_dict) pair for the requested report type."""
+    ) -> tuple[TableFrame, dict[str, Any]]:
+        """Generate a (TableFrame, summary_dict) pair for the requested report type."""
         today = datetime.now().strftime("%Y-%m-%d")
         eff_end = end_date or today
 
@@ -85,7 +82,7 @@ class ReportGenerator:
         student_id: Optional[int],
         department_id: Optional[int],
         status: Optional[str] = None,
-    ) -> pd.DataFrame:
+    ) -> TableFrame:
         clauses = ["a.date >= ?", "a.date <= ?"]
         params: list[Any] = [start_date, end_date]
 
@@ -122,14 +119,18 @@ class ReportGenerator:
             """,
             tuple(params),
         )
-        return pd.DataFrame(rows)
+        cols = [
+            "Student ID", "Student Name", "Department", "Year", "Section",
+            "Session", "Date", "Time", "Mode", "Status", "Source",
+        ]
+        return TableFrame(rows, columns=cols)
 
     def _build_department_report(
         self,
         start_date: str,
         end_date: str,
         department_id: Optional[int],
-    ) -> pd.DataFrame:
+    ) -> TableFrame:
         clauses = ["a.date >= ?", "a.date <= ?"]
         params: list[Any] = [start_date, end_date]
         if department_id is not None:
@@ -154,11 +155,18 @@ class ReportGenerator:
             """,
             tuple(params),
         )
-        df = pd.DataFrame(rows)
-        if not df.empty:
-            denom = (df["Present Records"] + df["Late Records"] + df["Absent Records"]).replace(0, 1)
-            df["Attendance %"] = ((df["Present Records"] + df["Late Records"]) / denom * 100.0).round(2)
-        return df
+        for row in rows:
+            p = int(row.get("Present Records") or 0)
+            l = int(row.get("Late Records") or 0)
+            a = int(row.get("Absent Records") or 0)
+            denom = p + l + a
+            row["Attendance %"] = round(((p + l) / denom) * 100.0, 2) if denom > 0 else 0.0
+
+        cols = [
+            "Department", "Active Students", "Present Records",
+            "Late Records", "Absent Records", "Leave Records", "Attendance %",
+        ]
+        return TableFrame(rows, columns=cols)
 
     def _build_entry_exit_report(
         self,
@@ -166,7 +174,7 @@ class ReportGenerator:
         end_date: str,
         student_id: Optional[int],
         department_id: Optional[int],
-    ) -> pd.DataFrame:
+    ) -> TableFrame:
         clauses = ["a.date >= ?", "a.date <= ?", "a.mode IN ('Entry', 'Exit')"]
         params: list[Any] = [start_date, end_date]
         if student_id is not None:
@@ -195,7 +203,8 @@ class ReportGenerator:
             """,
             tuple(params),
         )
-        return pd.DataFrame(rows)
+        cols = ["Date", "Student ID", "Student Name", "Department", "Entry Time", "Exit Time", "Entry Status"]
+        return TableFrame(rows, columns=cols)
 
     def _build_percentage_report(
         self,
@@ -203,7 +212,7 @@ class ReportGenerator:
         end_date: str,
         student_id: Optional[int],
         department_id: Optional[int],
-    ) -> pd.DataFrame:
+    ) -> TableFrame:
         clauses = ["s.is_active = 1"]
         params: list[Any] = [start_date, end_date]
         if student_id is not None:
@@ -236,24 +245,28 @@ class ReportGenerator:
             """,
             tuple(params),
         )
-        df = pd.DataFrame(rows)
-        if not df.empty:
-            for col in ("Present", "Late", "Absent", "Leave"):
-                df[col] = df[col].fillna(0).astype(int)
-            denom = df["Present"] + df["Late"] + df["Absent"]
-            df["Counted Days"] = denom
-            df["Attendance %"] = [
-                round(((p + l) / d) * 100.0, 2) if d > 0 else 0.0
-                for p, l, d in zip(df["Present"], df["Late"], denom)
-            ]
-        return df
+        for row in rows:
+            p = int(row.get("Present") or 0)
+            l = int(row.get("Late") or 0)
+            a = int(row.get("Absent") or 0)
+            lv = int(row.get("Leave") or 0)
+            denom = p + l + a
+            row["Present"] = p
+            row["Late"] = l
+            row["Absent"] = a
+            row["Leave"] = lv
+            row["Counted Days"] = denom
+            row["Attendance %"] = round(((p + l) / denom) * 100.0, 2) if denom > 0 else 0.0
+
+        cols = ["Student ID", "Student Name", "Department", "Present", "Late", "Absent", "Leave", "Counted Days", "Attendance %"]
+        return TableFrame(rows, columns=cols)
 
     def _build_summary(
         self,
         report_type: str,
         start_date: str,
         end_date: str,
-        df: pd.DataFrame,
+        df: TableFrame,
     ) -> dict[str, Any]:
         institution = self.db.get_setting("institution_name", config.DEFAULT_INSTITUTION_NAME)
         summary: dict[str, Any] = {
@@ -265,9 +278,10 @@ class ReportGenerator:
             "attendance_percentage": None,
         }
         if not df.empty and "Status" in df.columns:
-            p = int((df["Status"] == "Present").sum())
-            l = int((df["Status"] == "Late").sum())
-            a = int((df["Status"] == "Absent").sum())
+            statuses = df["Status"].tolist()
+            p = sum(1 for s in statuses if s == "Present")
+            l = sum(1 for s in statuses if s == "Late")
+            a = sum(1 for s in statuses if s == "Absent")
             denom = p + l + a
             summary["present_count"] = p
             summary["late_count"] = l
@@ -275,13 +289,15 @@ class ReportGenerator:
             if denom > 0:
                 summary["attendance_percentage"] = round(((p + l) / denom) * 100.0, 2)
         elif not df.empty and "Attendance %" in df.columns:
-            summary["attendance_percentage"] = round(float(df["Attendance %"].mean()), 2)
+            vals = [float(v) for v in df["Attendance %"].tolist() if v is not None]
+            if vals:
+                summary["attendance_percentage"] = round(sum(vals) / len(vals), 2)
         return summary
 
     @staticmethod
-    def export_csv(df: pd.DataFrame, output_path: Path | str) -> Path:
-        """Write report DataFrame to CSV."""
+    def export_csv(df: TableFrame, output_path: Path | str) -> Path:
+        """Write report table to CSV."""
         out = Path(output_path)
         out.parent.mkdir(parents=True, exist_ok=True)
-        df.to_csv(out, index=False, encoding="utf-8-sig")
+        out.write_bytes(df.to_csv_bytes())
         return out
